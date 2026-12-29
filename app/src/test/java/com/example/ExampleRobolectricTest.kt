@@ -2,8 +2,9 @@ package com.example
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
-import com.example.data.PsiphonConstants
 import com.example.vpn.DnsResponseCache
+import com.imad.library.ImadRegions
+import com.imad.library.ImadServerStore
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -83,13 +84,18 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun psiphonConstants_regionLookupsWork() {
-        assertEquals("Fastest Auto", PsiphonConstants.regionName(""))
-        assertEquals("⚡", PsiphonConstants.regionFlag(""))
-        assertEquals("Germany", PsiphonConstants.regionName("de"))
-        assertEquals("🇩🇪", PsiphonConstants.regionFlag("DE"))
-        assertEquals("ZZ", PsiphonConstants.regionName("zz"))
-        assertEquals("🌐", PsiphonConstants.regionFlag("zz"))
+    fun imadRegions_andServerStore_loadCleanServersFromAssets() {
+        assertEquals("Fastest Auto", ImadRegions.regionName(""))
+        assertEquals("⚡", ImadRegions.regionFlag(""))
+        assertEquals("Germany", ImadRegions.regionName("de"))
+        assertEquals("🇩🇪", ImadRegions.regionFlag("DE"))
+        assertEquals("ZZ", ImadRegions.regionName("zz"))
+        assertEquals("🌐", ImadRegions.regionFlag("zz"))
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val entries = ImadServerStore.loadFromAssets(context)
+        assertEquals(300, entries.size)
+        assertTrue(entries.all { it.sshPort == 22 && it.sshUsername.isNotBlank() && it.sshPassword.isNotBlank() })
     }
 
     private fun buildDnsQuery(txId: Int, labels: List<String>): ByteArray {

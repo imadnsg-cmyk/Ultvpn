@@ -39,7 +39,15 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -93,6 +101,7 @@ fun SettingsScreen(
 ) {
     val s = state.settings
     val context = LocalContext.current
+    var showAdvanced by remember { mutableStateOf(false) }
 
     Box(modifier = modifier.fillMaxSize()) {
         Column(
@@ -104,27 +113,27 @@ fun SettingsScreen(
                 .padding(horizontal = 20.dp, vertical = 14.dp),
         ) {
             Text(
-                text = "Engine & Tuning",
+                text = "Settings",
                 style = MaterialTheme.typography.headlineMedium,
                 color = MaterialTheme.colorScheme.onBackground,
             )
             Text(
-                text = "Multipath tunnels, MTU clamping, DNS cache & widget",
+                text = "Everything is already tuned to Best Auto — just tap Connect",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // One-Tap Smart Auto Preset (Syria + Gaming)
+            // One-Tap Best Auto Preset
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = MaterialTheme.shapes.medium,
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 border = BorderStroke(
                     1.dp,
-                    if (s.isSmartAuto) com.example.ui.theme.SignalEmerald.copy(alpha = 0.5f)
-                    else com.example.ui.theme.SignalAmber.copy(alpha = 0.45f),
+                    if (s.isSmartAuto) SignalEmerald.copy(alpha = 0.5f)
+                    else SignalAmber.copy(alpha = 0.45f),
                 ),
             ) {
                 Row(
@@ -136,12 +145,12 @@ fun SettingsScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                         Text(
-                            text = "One-Tap Smart Auto (Syria & Games)",
+                            text = if (s.isSmartAuto) "Best Auto Mode (Active)" else "Restore Best Auto Mode",
                             style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
                         Text(
-                            text = "Nearest EU • Direct QUIC/OSSH • 2x pool • MTU 1320 • 1MB Window",
+                            text = "Lowest ping & jitter, fastest auto server, zero-leak protection",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -149,31 +158,22 @@ fun SettingsScreen(
                     Button(
                         onClick = {
                             onApplySmartAuto()
-                            Toast.makeText(context, "Smart Auto applied — tap Connect!", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "Best Auto applied — tap Connect!", Toast.LENGTH_SHORT).show()
                         },
                         enabled = !s.isSmartAuto,
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = com.example.ui.theme.SignalEmerald,
+                            containerColor = SignalEmerald,
                             contentColor = MaterialTheme.colorScheme.onPrimary,
                         ),
                         modifier = Modifier
                             .heightIn(min = 48.dp)
                             .testTag("apply_smart_auto_button"),
                     ) {
-                        Text(if (s.isSmartAuto) "On" else "Apply", style = MaterialTheme.typography.labelLarge)
+                        Text(if (s.isSmartAuto) "On" else "Reset", style = MaterialTheme.typography.labelLarge)
                     }
                 }
             }
-
-            Spacer(modifier = Modifier.height(14.dp))
-
-            com.example.ui.components.PrivacyShieldCard(
-                state = state,
-                onToggleFullProtection = onToggleFullProtection,
-                onToggleStealthAdBlocker = onToggleStealthAdBlocker,
-                onToggleSimShield = onToggleSimShield,
-            )
 
             Spacer(modifier = Modifier.height(14.dp))
 
@@ -222,7 +222,7 @@ fun SettingsScreen(
                             val msg = if (ok) {
                                 "Widget pin request sent"
                             } else {
-                                "Long-press home screen → Widgets → PulseVPN"
+                                "Long-press home screen → Widgets → NASME"
                             }
                             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                         },
@@ -303,9 +303,72 @@ fun SettingsScreen(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // Protocol Mode Section
-            SectionHeader(icon = Icons.Rounded.RocketLaunch, title = "Tunnel Protocol")
-            Spacer(modifier = Modifier.height(8.dp))
+            // Collapsible Advanced Settings toggle (collapsed by default for simplicity)
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 58.dp)
+                    .clickable { showAdvanced = !showAdvanced }
+                    .testTag("toggle_advanced_settings"),
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Tune,
+                            contentDescription = null,
+                            tint = PulseCyan,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text(
+                                text = "Advanced Settings (Optional)",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = if (showAdvanced) "Tap to hide manual controls" else "Already optimized — only open if you want manual tuning",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    Icon(
+                        imageVector = if (showAdvanced) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = if (showAdvanced) "Hide advanced settings" else "Show advanced settings",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            AnimatedVisibility(visible = showAdvanced) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    com.example.ui.components.PrivacyShieldCard(
+                        state = state,
+                        onToggleFullProtection = onToggleFullProtection,
+                        onToggleStealthAdBlocker = onToggleStealthAdBlocker,
+                        onToggleSimShield = onToggleSimShield,
+                    )
+
+                    Spacer(modifier = Modifier.height(16.dp))
+
+                    // Protocol Mode Section
+                    SectionHeader(icon = Icons.Rounded.RocketLaunch, title = "Tunnel Protocol")
+                    Spacer(modifier = Modifier.height(8.dp))
             ProtocolMode.entries.forEach { mode ->
                 val selected = s.protocolMode == mode
                 Surface(
@@ -682,7 +745,7 @@ fun SettingsScreen(
 
                     SettingToggleRow(
                         title = "HTTP Proxy Turbo Assist",
-                        subtitle = "Routes browser/HTTP directly into Go core for maximum Mbps (Android 10+)",
+                        subtitle = "Routes browser/HTTP directly into Imadlibrary engine for maximum Mbps (Android 10+)",
                         checked = s.httpProxyAssist,
                         onCheckedChange = onToggleHttpAssist,
                         testTag = "toggle_http_assist",
@@ -738,7 +801,7 @@ fun SettingsScreen(
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = "Connect VPN to view live Go tunnel-core notices.",
+                            text = "Connect VPN to view live Imadlibrary tunnel notices.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -760,6 +823,8 @@ fun SettingsScreen(
                     }
                 }
             }
+                }
+            }
 
             Spacer(modifier = Modifier.height(16.dp))
 
@@ -775,7 +840,7 @@ fun SettingsScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Text(
-                        text = "PulseVPN Turbo + Gaming",
+                        text = "NASME",
                         style = MaterialTheme.typography.titleMedium,
                         color = PulseCyan,
                     )
@@ -787,7 +852,7 @@ fun SettingsScreen(
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "Multipath • Native DSCP EF UDP • AIR Router • DNS Cache",
+                        text = "Imadlibrary 2MB Window • Multipath • AIR Router • DNS Cache",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

@@ -2,8 +2,8 @@ package com.example
 
 import com.example.data.AirNodeResult
 import com.example.data.GameCatalog
-import com.example.data.PsiphonConstants
 import com.example.ui.components.Formatters
+import com.imad.library.ImadRegions
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -22,6 +22,12 @@ class ExampleUnitTest {
         assertEquals(55.4, lossy, 0.0001)
         assertTrue("Stable node must outrank jittery node", stable < jittery)
         assertTrue("Jittery node must outrank lossy node", jittery < lossy)
+
+        val gStable = AirNodeResult.computeGameScore(avgMs = 15.0, jitterMs = 0.4, p95SpreadMs = 1.0, lossCount = 0)
+        val gSpiky = AirNodeResult.computeGameScore(avgMs = 13.0, jitterMs = 2.0, p95SpreadMs = 8.0, lossCount = 0)
+        val gLossy = AirNodeResult.computeGameScore(avgMs = 10.0, jitterMs = 0.2, p95SpreadMs = 0.5, lossCount = 1)
+        assertTrue("Low-jitter game node must beat spiky lower-avg node", gStable < gSpiky)
+        assertTrue("Zero-loss game node must beat lossy node", gSpiky < gLossy)
     }
 
     @Test
@@ -43,7 +49,7 @@ class ExampleUnitTest {
             )
             assertTrue(
                 "Unknown region ${game.recommendedRegion} for ${game.id}",
-                PsiphonConstants.REGIONS.containsKey(game.recommendedRegion),
+                ImadRegions.REGIONS.containsKey(game.recommendedRegion),
             )
         }
     }
@@ -79,7 +85,7 @@ class ExampleUnitTest {
             for (region in game.serverRegions) {
                 assertTrue(
                     "Invalid server region $region for ${game.id}",
-                    PsiphonConstants.REGIONS.containsKey(region),
+                    ImadRegions.REGIONS.containsKey(region),
                 )
             }
         }
@@ -118,7 +124,7 @@ class ExampleUnitTest {
         val defaults = com.example.data.VpnSettings()
         assertTrue(defaults.isSmartAuto)
         assertEquals("", defaults.selectedRegion)
-        assertEquals(com.example.data.ProtocolMode.AUTO_TURBO, defaults.protocolMode)
+        assertEquals(com.example.data.ProtocolMode.IMAD_TURBO, defaults.protocolMode)
         assertEquals(com.example.data.SpeedProfile.BALANCED, defaults.speedProfile)
         assertEquals(1320, defaults.mtu)
         assertEquals(2, defaults.tunnelPoolSize)
@@ -134,19 +140,11 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun allProtocolModes_useOnlyValidPsiphonProtocols() {
-        val valid = com.example.vpn.PulseVpnService.VALID_TUNNEL_PROTOCOLS
-        for (mode in com.example.data.ProtocolMode.entries) {
-            for (proto in mode.protocols) {
-                assertTrue(
-                    "Invalid protocol '$proto' in ProtocolMode.${mode.name}",
-                    proto in valid,
-                )
-            }
-        }
-        assertEquals(listOf("QUIC-OSSH"), com.example.data.ProtocolMode.QUIC_UDP.protocols)
-        assertEquals(listOf("TLS-OSSH"), com.example.data.ProtocolMode.TLS_STEALTH.protocols)
-        assertFalse(com.example.data.ProtocolMode.QUIC_UDP.protocols.contains("QUICv1"))
+    fun imadProtocolModes_areDistinctAndUseTwoMegabyteWindow() {
+        val badges = com.example.data.ProtocolMode.entries.map { it.badge }.toSet()
+        assertEquals(com.example.data.ProtocolMode.entries.size, badges.size)
+        assertEquals(64, com.example.vpn.PulseVpnService.SSH_CHANNEL_WINDOW_PACKETS)
+        assertTrue(com.example.data.ProtocolMode.entries.all { it.displayName.contains("Imadlibrary") })
     }
 
     @Test
@@ -169,7 +167,7 @@ class ExampleUnitTest {
 
     @Test
     fun loadBalancePolicy_computesConfigAcrossModesAndBounds() {
-        val single = com.example.vpn.LoadBalancePolicy.computePsiphonPoolConfig(
+        val single = com.example.vpn.LoadBalancePolicy.computeImadPoolConfig(
             com.example.data.VpnSettings(tunnelPoolSize = 1, workerPoolSize = 4, loadBalanceFailover = true),
         )
         assertEquals(1, single.tunnelPoolSize)
@@ -177,7 +175,7 @@ class ExampleUnitTest {
         assertEquals(3000, single.serverAffinityGraceMs)
         assertEquals(1, single.maxConnectRetries)
 
-        val spread = com.example.vpn.LoadBalancePolicy.computePsiphonPoolConfig(
+        val spread = com.example.vpn.LoadBalancePolicy.computeImadPoolConfig(
             com.example.data.VpnSettings(tunnelPoolSize = 4, workerPoolSize = 6, loadBalanceFailover = true),
         )
         assertEquals(4, spread.tunnelPoolSize)
@@ -186,7 +184,7 @@ class ExampleUnitTest {
         assertEquals(500, spread.serverAffinityGraceMs)
         assertEquals(2, spread.maxConnectRetries)
 
-        val clampedNoFailover = com.example.vpn.LoadBalancePolicy.computePsiphonPoolConfig(
+        val clampedNoFailover = com.example.vpn.LoadBalancePolicy.computeImadPoolConfig(
             com.example.data.VpnSettings(tunnelPoolSize = 99, workerPoolSize = 1, loadBalanceFailover = false),
         )
         assertEquals(8, clampedNoFailover.tunnelPoolSize)
@@ -197,21 +195,6 @@ class ExampleUnitTest {
         assertEquals(com.example.data.LoadBalanceMode.BALANCED, com.example.data.LoadBalanceMode.fromPoolSize(2))
         assertEquals(com.example.data.LoadBalanceMode.SPREAD, com.example.data.LoadBalanceMode.fromPoolSize(4))
         assertEquals(com.example.data.LoadBalanceMode.TURBO_POOL, com.example.data.LoadBalanceMode.fromPoolSize(6))
-    }
-
-    @Test
-    fun loadBalancePolicy_parsesActiveTunnelCountNotices() {
-        assertEquals(3, com.example.vpn.LoadBalancePolicy.parseActiveTunnelCount("""Tunnels: {"count":3}"""))
-        assertEquals(
-            4,
-            com.example.vpn.LoadBalancePolicy.parseActiveTunnelCount(
-                """{"noticeType":"Tunnels","data":{"count":4}}""",
-            ),
-        )
-        assertEquals(2, com.example.vpn.LoadBalancePolicy.parseActiveTunnelCount("establishedTunnelsCount=2"))
-        assertEquals(null, com.example.vpn.LoadBalancePolicy.parseActiveTunnelCount("ConnectedServerRegion: BE"))
-        assertEquals(null, com.example.vpn.LoadBalancePolicy.parseActiveTunnelCount("""ExitingTunnels: {"count":0}"""))
-        assertEquals(null, com.example.vpn.LoadBalancePolicy.parseActiveTunnelCount(""))
     }
 
     @Test
@@ -515,5 +498,29 @@ class ExampleUnitTest {
         val rewritten = String(plainReq.rewrittenHeaderBytes, Charsets.ISO_8859_1)
         assertTrue(rewritten.startsWith("GET /ping?x=1 HTTP/1.1\r\n"))
         assertFalse(rewritten.contains("Proxy-Connection", ignoreCase = true))
+    }
+
+    @Test
+    fun gameTargetRegions_mapToValidImadRegions() {
+        val targets = com.example.data.GameTargetRegion.entries
+        assertTrue(targets.size >= 5)
+        for (target in targets) {
+            assertTrue(
+                "Invalid primaryRegion ${target.primaryRegion} for ${target.name}",
+                ImadRegions.REGIONS.containsKey(target.primaryRegion),
+            )
+            assertTrue("Empty fallbackRegions for ${target.name}", target.fallbackRegions.isNotEmpty())
+            assertEquals(
+                "First fallback should match primaryRegion for ${target.name}",
+                target.primaryRegion,
+                target.fallbackRegions.first(),
+            )
+            for (code in target.fallbackRegions) {
+                assertTrue(
+                    "Invalid fallback region $code for ${target.name}",
+                    ImadRegions.REGIONS.containsKey(code),
+                )
+            }
+        }
     }
 }

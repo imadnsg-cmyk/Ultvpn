@@ -41,8 +41,11 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,8 +55,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.GameProfile
-import com.example.data.PsiphonConstants
+import com.example.data.GameTargetRegion
 import com.example.data.SplitTunnelMode
+import com.imad.library.ImadRegions
 import com.example.ui.DashboardUiState
 import com.example.ui.theme.ElectricSky
 import com.example.ui.theme.PulseCyan
@@ -64,6 +68,8 @@ import java.util.Locale
 @Composable
 fun GamesScreen(
     state: DashboardUiState,
+    onGameConnect: (GameTargetRegion) -> Unit = {},
+    onDisconnect: () -> Unit = {},
     onRunAirProbe: (String) -> Unit,
     onToggleUdpRelay: (Boolean) -> Unit,
     onSelectSplitMode: (SplitTunnelMode) -> Unit,
@@ -76,6 +82,7 @@ fun GamesScreen(
     val priorityGames = remember(state.games) { state.games.filter { it.isFavorite } }
     val otherGames = remember(state.games) { state.games.filter { !it.isFavorite } }
     val chosenRegions = remember { mutableStateMapOf<String, String>() }
+    var selectedTarget by remember { mutableStateOf(GameTargetRegion.EU_FRANKFURT) }
 
     Box(modifier = modifier.fillMaxSize()) {
         LazyColumn(
@@ -89,15 +96,173 @@ fun GamesScreen(
             item {
                 Column {
                     Text(
-                        text = "Gaming Booster",
+                        text = "Games",
                         style = MaterialTheme.typography.headlineMedium,
                         color = MaterialTheme.colorScheme.onBackground,
                     )
                     Text(
-                        text = "Ordered FIFO UDP fast-path • AIR jitter routing • $installedCount installed game(s) detected",
+                        text = "Dedicated low-jitter connect • 10-probe AIR stability • $installedCount installed",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+            }
+
+            // Dedicated One-Tap Game Connect Hero Card
+            item {
+                val isConnected = state.metrics.status == com.example.data.TunnelStatus.CONNECTED
+                val isGameMode = state.settings.activeGameName.isNotBlank() && isConnected
+                val isScanning = state.isRunningAir
+                val accent = if (isGameMode) SignalEmerald else PulseCyan
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.large,
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(1.2.dp, accent.copy(alpha = if (isGameMode) 0.7f else 0.45f)),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(
+                                        accent.copy(alpha = 0.12f),
+                                        Color.Transparent,
+                                    ),
+                                ),
+                            )
+                            .padding(16.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.SportsEsports,
+                                    contentDescription = null,
+                                    tint = accent,
+                                    modifier = Modifier.size(26.dp),
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column {
+                                    Text(
+                                        text = if (isGameMode) "Game Mode Active" else "Game Connect",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Text(
+                                        text = when {
+                                            isScanning -> "Racing DNS & scanning ${selectedTarget.flag} ${selectedTarget.label}..."
+                                            isGameMode -> "${ImadRegions.regionFlag(state.metrics.activeRegion)} ${state.metrics.activeServerLabel.ifBlank { "Locked lowest-jitter node" }} • DNS ${state.settings.dnsProvider.displayName}"
+                                            bestAir != null -> "Target: ${selectedTarget.flag} ${selectedTarget.label} • Best: ${ImadRegions.regionFlag(bestAir.region)} ${bestAir.region} ${String.format(Locale.US, "%.1f", bestAir.avgMs)}ms (jitter ${String.format(Locale.US, "%.2f", bestAir.jitterMs)}ms)"
+                                            else -> "Target: ${selectedTarget.flag} ${selectedTarget.label} • auto-races DNS & 10 probes"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            GameTargetRegion.entries.forEach { target ->
+                                val isSelected = selectedTarget == target
+                                Surface(
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .clickable { selectedTarget = target }
+                                        .testTag("game_target_${target.name.lowercase(Locale.ROOT)}"),
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (isSelected) accent.copy(alpha = 0.22f)
+                                    else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isSelected) accent else MaterialTheme.colorScheme.outlineVariant,
+                                    ),
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = "${target.flag} ${target.label}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (isSelected) accent else MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Button(
+                                onClick = { onGameConnect(selectedTarget) },
+                                enabled = !isScanning,
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = accent,
+                                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 50.dp)
+                                    .testTag("game_connect_button"),
+                            ) {
+                                if (isScanning) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Scanning...", style = MaterialTheme.typography.labelLarge)
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Bolt,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (isGameMode) "Re-Scan & Optimize" else "Game Connect",
+                                        style = MaterialTheme.typography.labelLarge,
+                                    )
+                                }
+                            }
+                            if (isConnected) {
+                                OutlinedButton(
+                                    onClick = onDisconnect,
+                                    shape = RoundedCornerShape(14.dp),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                    modifier = Modifier
+                                        .heightIn(min = 50.dp)
+                                        .testTag("game_disconnect_button"),
+                                ) {
+                                    Text("Stop", style = MaterialTheme.typography.labelLarge)
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -206,7 +371,7 @@ fun GamesScreen(
                         }
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = "Note: Psiphon SOCKS5 is TCP-only. If Wild Rift still shows 100013 after Single-IP Boost + UDP OFF, try another region (DE/NL/FR) or Airplane Mode + Wi-Fi; live in-match UDP requires a UDP-capable VPN (WireGuard/WARP).",
+                            text = "Note: Imadlibrary SOCKS5 is TCP-only. If Wild Rift still shows 100013 after Single-IP Boost + UDP OFF, try another region (DE/NL/FR) or Airplane Mode + Wi-Fi; live in-match UDP requires a UDP-capable VPN (WireGuard/WARP).",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -281,14 +446,14 @@ fun GamesScreen(
                                 ) {
                                     Column {
                                         Text(
-                                            text = "#1 ${PsiphonConstants.regionFlag(bestAir.region)} ${PsiphonConstants.regionName(bestAir.region)} (${bestAir.ip})",
+                                            text = "#1 ${ImadRegions.regionFlag(bestAir.region)} ${ImadRegions.regionName(bestAir.region)} (${bestAir.ip})",
                                             style = MaterialTheme.typography.labelMedium,
                                             color = SignalEmerald,
                                         )
                                         Text(
                                             text = String.format(
                                                 Locale.US,
-                                                "Avg %.1fms • Jitter %.1fms • Loss %d/5",
+                                                "Avg %.1fms • Jitter %.2fms • Loss %d/10",
                                                 bestAir.avgMs,
                                                 bestAir.jitterMs,
                                                 bestAir.lossCount,
@@ -444,7 +609,7 @@ fun GamesScreen(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    text = "Best: ${PsiphonConstants.regionFlag(game.recommendedRegion)} ${game.recommendedRegion} • MTU ${game.recommendedMtu}",
+                                    text = "Best: ${ImadRegions.regionFlag(game.recommendedRegion)} ${game.recommendedRegion} • MTU ${game.recommendedMtu}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = SignalAmber,
                                 )
@@ -608,7 +773,7 @@ private fun PriorityGameCard(
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = "${PsiphonConstants.regionFlag(code)} $code",
+                                text = "${ImadRegions.regionFlag(code)} $code",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = if (isSelected) accent else MaterialTheme.colorScheme.onSurface,
                             )

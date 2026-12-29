@@ -3,18 +3,18 @@ package com.jcraft.jsch;
 import java.nio.charset.StandardCharsets;
 
 /**
- * Minimal helper placed in com.jcraft.jsch to access package-private
- * Session.write(Packet) and Channel window sizing without reflection.
+ * Core Imadlibrary protocol helper placed in com.jcraft.jsch to access package-private
+ * Session.write(Packet) and ChannelDirectTCPIP window sizing without reflection.
  */
-public final class PsiphonJschHandshake {
-    private static final int LOCAL_WINDOW_BYTES = 2 * 1024 * 1024; // 2 MB OpenSSH window
-    private static final int LOCAL_MAX_PACKET = 32768;
+public final class ImadJschHandshake {
+    public static final int LOCAL_WINDOW_BYTES = 2 * 1024 * 1024; // 2 MB OpenSSH window
+    public static final int LOCAL_MAX_PACKET = 32768;
 
-    private PsiphonJschHandshake() {}
+    private ImadJschHandshake() {}
 
     /**
      * Sends RFC 4254 SSH_MSG_GLOBAL_REQUEST "psiphon-handshake" with raw UTF-8 JSON bytes
-     * (no 4-byte string length prefix, matching Go x/crypto/ssh SendRequest wire format).
+     * (without 4-byte length prefix) required to unlock direct-tcpip forwarding channels.
      */
     public static void sendHandshake(Session session, String jsonPayload) throws Exception {
         byte[] nameBytes = "psiphon-handshake".getBytes(StandardCharsets.US_ASCII);
@@ -30,8 +30,8 @@ public final class PsiphonJschHandshake {
     }
 
     /**
-     * Configures a ChannelDirectTCPIP with a full 2 MB local SSH receive window
-     * and 32 KB max packet size before connecting.
+     * Configures ChannelDirectTCPIP with a full 2 MB local SSH receive window
+     * (eliminating the 128 KB single-stream throughput bottleneck).
      */
     public static void tuneChannelWindow(ChannelDirectTCPIP channel) {
         channel.lwsize_max = LOCAL_WINDOW_BYTES;

@@ -11,8 +11,8 @@ import android.view.View
 import android.widget.RemoteViews
 import com.example.MainActivity
 import com.example.R
-import com.example.data.PsiphonConstants
 import com.example.data.TunnelStatus
+import com.imad.library.ImadRegions
 import com.example.vpn.PulseVpnService
 import com.example.vpn.TunnelStateHolder
 
@@ -40,7 +40,7 @@ class PulseVpnWidgetProvider : AppWidgetProvider() {
                 TunnelStatus.CONNECTED -> {
                     val regionCode = metrics.activeRegion.takeIf { it.isNotBlank() && it != "AUTO" }.orEmpty()
                     val serverSubtitle = metrics.activeServerLabel.ifBlank {
-                        PsiphonConstants.regionName(regionCode)
+                        ImadRegions.regionName(regionCode)
                     }
                     views.setInt(R.id.widget_root, "setBackgroundResource", R.drawable.widget_bg_connected)
                     views.setImageViewResource(R.id.widget_lock_icon, R.drawable.ic_widget_lock_closed)
@@ -48,7 +48,7 @@ class PulseVpnWidgetProvider : AppWidgetProvider() {
                     views.setTextViewText(R.id.widget_subtitle, serverSubtitle)
                     views.setViewVisibility(R.id.widget_subtitle, View.VISIBLE)
                     if (regionCode.isNotBlank()) {
-                        views.setTextViewText(R.id.widget_flag_badge, PsiphonConstants.regionFlag(regionCode))
+                        views.setTextViewText(R.id.widget_flag_badge, ImadRegions.regionFlag(regionCode))
                         views.setViewVisibility(R.id.widget_flag_badge, View.VISIBLE)
                     } else {
                         views.setViewVisibility(R.id.widget_flag_badge, View.GONE)

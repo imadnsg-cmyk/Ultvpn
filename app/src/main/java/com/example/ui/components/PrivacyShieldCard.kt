@@ -129,7 +129,7 @@ fun PrivacyShieldCard(
                 ShieldToggleRow(
                     icon = Icons.Rounded.VideocamOff,
                     title = "1. Full Protection (Camera & Screen)",
-                    subtitle = "Blocks screenshots/recording of PulseVPN (FLAG_SECURE), watches camera & virtual-display activity, and locks VPN to zero-leak mode.",
+                    subtitle = "Blocks screenshots/recording of NASME (FLAG_SECURE), watches camera & virtual-display activity, and locks VPN to zero-leak mode.",
                     checked = s.fullProtectionEnabled,
                     onCheckedChange = onToggleFullProtection,
                     testTag = "toggle_full_protection",

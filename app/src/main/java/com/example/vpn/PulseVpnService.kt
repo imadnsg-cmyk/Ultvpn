@@ -12,13 +12,14 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
-import ca.psiphon.PsiphonTunnel
 import com.example.MainActivity
 import com.example.PulseVpnApp
 import com.example.R
-import com.example.data.PsiphonConstants
+import com.example.data.ProtocolMode
+import com.example.data.SplitTunnelMode
 import com.example.data.TunnelStatus
 import com.example.data.VpnSettings
+import com.imad.library.ImadRegions
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -29,29 +30,22 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import org.json.JSONArray
-import org.json.JSONObject
-import java.io.File
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
-class PulseVpnService : VpnService(), PsiphonTunnel.HostService {
+class PulseVpnService : VpnService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lifecycleMutex = Mutex()
     private val tunSetupMutex = Mutex()
     private val isRunning = AtomicBoolean(false)
-    private var psiphonTunnel: PsiphonTunnel? = null
-    private var nativeSshEngine: NativeSshEngine? = null
+    private var imadEngine: NativeSshEngine? = null
     private var tunInterface: ParcelFileDescriptor? = null
     private var bridge: TunToSocksBridge? = null
     private var bandwidthSamplerJob: Job? = null
 
     @Volatile
     private var activeSettings: VpnSettings = VpnSettings()
-
-    @Volatile
-    private var activeConfigJson: String = "{}"
 
     @Volatile
     private var socksPort: Int = 0
@@ -76,28 +70,8 @@ class PulseVpnService : VpnService(), PsiphonTunnel.HostService {
         private const val NOTIFICATION_CHANNEL_ID = "pulsevpn_tunnel_channel"
         private const val NOTIFICATION_ID = 7001
 
-        // Psiphon's forked x/crypto/ssh defaults to 4 * 32KB (128KB) which caps a single
-        // channel at ~10.7 Mbps @ 98ms RTT. 64 * 32KB (2MB) matches standard OpenSSH.
+        // Imadlibrary sets SO_RCVBUF/SSH channel window to 64 * 32KB (2MB) per channel.
         const val SSH_CHANNEL_WINDOW_PACKETS = 64
-
-        // Exact protocol names accepted by psiphon-tunnel-core TunnelProtocols.Validate
-        val VALID_TUNNEL_PROTOCOLS = setOf(
-            "SSH",
-            "OSSH",
-            "TLS-OSSH",
-            "QUIC-OSSH",
-            "DTLS-OSSH",
-            "SHADOWSOCKS-OSSH",
-            "UNFRONTED-MEEK-OSSH",
-            "UNFRONTED-MEEK-HTTPS-OSSH",
-            "UNFRONTED-MEEK-SESSION-TICKET-OSSH",
-            "FRONTED-MEEK-OSSH",
-            "FRONTED-MEEK-HTTP-OSSH",
-            "FRONTED-MEEK-HTTPS-OSSH",
-            "FRONTED-MEEK-QUIC-OSSH",
-            "CONJURE-OSSH",
-            "TAPDANCE-OSSH",
-        )
 
         fun startConnect(context: Context) {
             val intent = Intent(context, PulseVpnService::class.java).apply {
@@ -156,7 +130,9 @@ class PulseVpnService : VpnService(), PsiphonTunnel.HostService {
                 serviceScope.launch {
                     lifecycleMutex.withLock {
                         if (isRunning.get()) {
-                            runCatching { psiphonTunnel?.reconnectPsiphon() }
+                            TunnelStateHolder.setStatus(TunnelStatus.RECONNECTING)
+                            TunnelStateHolder.addLog("IMAD", "Rotating Imadlibrary tunnel pool...")
+                            runCatching { imadEngine?.triggerPoolFailover() }
                         }
                     }
                 }
@@ -168,7 +144,7 @@ class PulseVpnService : VpnService(), PsiphonTunnel.HostService {
                     lifecycleMutex.withLock {
                         if (isRunning.get()) {
                             TunnelStateHolder.setStatus(TunnelStatus.RECONNECTING)
-                            TunnelStateHolder.addLog("VPN", "Restarting tunnel with updated settings...")
+                            TunnelStateHolder.addLog("VPN", "Restarting Imadlibrary tunnel with updated settings...")
                             stopTunnelInternal(updateStatusToDisconnected = false)
                             delay(150L)
                         }
@@ -178,7 +154,7 @@ class PulseVpnService : VpnService(), PsiphonTunnel.HostService {
                 return START_STICKY
             }
             ACTION_CONNECT, null -> {
-                startForegroundSafe(getString(R.string.vpn_status_connecting), "Racing fastest server nodes...")
+                startForegroundSafe(getString(R.string.vpn_status_connecting), "Racing fastest Imadlibrary nodes...")
                 serviceScope.launch {
                     lifecycleMutex.withLock {
                         if (!isRunning.get()) {
@@ -217,9 +193,9 @@ class PulseVpnService : VpnService(), PsiphonTunnel.HostService {
 
             val pinned = app.container.serverRepository.servers.value.firstOrNull { it.id == settings.pinnedServerId }
             val label = if (pinned != null) {
-                "${PsiphonConstants.regionName(pinned.region)} #${pinned.entryIndex + 1}"
+                "${ImadRegions.regionName(pinned.region)} #${pinned.entryIndex + 1}"
             } else if (settings.selectedRegion.isNotBlank()) {
-                PsiphonConstants.regionName(settings.selectedRegion)
+                ImadRegions.regionName(settings.selectedRegion)
             } else {
                 "Fastest server"
             }
@@ -230,15 +206,10 @@ class PulseVpnService : VpnService(), PsiphonTunnel.HostService {
                 protocolLabel = settings.protocolMode.badge,
             )
 
-            // Fast live RTT probe from THIS device's network (~450ms) so we pick the truly
-            // lowest-ping healthy servers (e.g. 2-14ms in Europe, ~70ms Mediterranean hubs in Syria)
-            // instead of blindly landing on a 280ms-310ms node.
-            val isNativeJsch = settings.protocolMode == com.example.data.ProtocolMode.NATIVE_JSCH
+            // Fast live SSH:22 RTT race from THIS device's network so we pick the truly
+            // lowest-ping healthy servers before dialing.
             if (settings.pinnedServerId.isBlank()) {
-                val fastFound = app.container.serverRepository.fastPreProbeForConnect(
-                    settings = settings,
-                    preferSshPort = isNativeJsch,
-                )
+                val fastFound = app.container.serverRepository.fastPreProbeForConnect(settings = settings)
                 if (fastFound > 0) {
                     val topNode = app.container.serverRepository.servers.value
                         .filter { it.probed && it.online && it.latencyMs > 0 }
@@ -246,111 +217,122 @@ class PulseVpnService : VpnService(), PsiphonTunnel.HostService {
                     if (topNode != null) {
                         TunnelStateHolder.addLog(
                             "PROBE",
-                            "Live probe (${if (isNativeJsch) "SSH:22" else "AUTO"}) ranked $fastFound online node(s) — best: ${topNode.region} ${topNode.ip} (${topNode.latencyMs}ms)",
+                            "Imadlibrary live probe ranked $fastFound online node(s) — best: ${topNode.region} ${topNode.ip} (${topNode.latencyMs}ms)",
                         )
                     }
                 }
             }
 
-            if (isNativeJsch) {
-                lastLoggedTunnelCount = -1
-                lastAutoReconnectMs = 0L
-                TunnelStateHolder.configureLoadBalanceTarget(1)
-                val candidates = if (settings.pinnedServerId.isNotBlank()) {
-                    listOfNotNull(pinned)
-                } else {
-                    app.container.serverRepository.servers.value
-                }
-                val wantsFastHttp = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                    settings.httpProxyAssist &&
-                    !settings.stealthAdBlockerEnabled &&
-                    !settings.simShieldEnabled
-                TunnelStateHolder.addLog(
-                    "JSCH",
-                    "Starting pure-Java JSch SSH engine (httpFastPath=$wantsFastHttp) over ${candidates.size} candidate(s)",
-                )
-                val engine = NativeSshEngine(
-                    context = applicationContext,
-                    protectSocket = { sock -> protect(sock) },
-                    enableHttpProxy = wantsFastHttp,
-                    onSocksPortReady = { port ->
-                        socksPort = port
-                        TunnelStateHolder.updateProxyPorts(socksPort = port)
-                        TunnelStateHolder.updateActiveTunnelCount(1)
-                        TunnelStateHolder.setStatus(TunnelStatus.CONNECTED)
-                        serviceScope.launch { establishVpnInterfaceIfReady() }
-                        startBandwidthSampler()
-                        val reg = TunnelStateHolder.metrics.value.activeRegion.ifBlank { "AUTO" }
-                        updateNotification(
-                            title = "PulseVPN • JSch (${PsiphonConstants.regionName(reg)})",
-                            text = if (wantsFastHttp) "Pure Java SSH • HTTP Fast-Path" else "Pure Java SSH • Ready",
-                        )
-                    },
-                    onHttpPortReady = { port ->
-                        httpPort = port
-                        if (wantsFastHttp) {
-                            TunnelStateHolder.updateProxyPorts(httpPort = port)
-                            TunnelStateHolder.addLog("PROXY", "JSch HTTP Fast-Path listening on 127.0.0.1:$port")
-                        }
-                    },
-                    onConnectedNode = { node, ms ->
-                        TunnelStateHolder.updateServerInfo(
-                            activeRegion = node.region,
-                            activeServerIp = node.ip,
-                            activeServerLabel = "JSch • ${PsiphonConstants.regionName(node.region)}",
-                            protocolLabel = "JSCH-SSH",
-                        )
-                        TunnelStateHolder.updateServerRateLimits(0L, 0L)
-                        TunnelStateHolder.addLog("JSCH", "Ready via ${node.region} ${node.ip} (auth+hs ${ms}ms)")
-                    },
-                    onBytesTransferred = { sent, recv ->
-                        TunnelStateHolder.recordBytesTransferred(sent, recv)
-                    },
-                    onLog = { tag, msg, isErr ->
-                        TunnelStateHolder.addLog(tag, msg, isErr)
-                    },
-                    onDisconnected = { reason ->
-                        TunnelStateHolder.addLog("JSCH", "Disconnected: $reason", isError = true)
-                        serviceScope.launch {
-                            lifecycleMutex.withLock {
-                                if (isRunning.get()) {
-                                    stopTunnelInternal(updateStatusToDisconnected = false)
-                                    TunnelStateHolder.setStatus(TunnelStatus.ERROR, reason)
-                                    stopForeground(STOP_FOREGROUND_REMOVE)
-                                    stopSelf()
-                                }
-                            }
-                        }
-                    },
-                )
-                nativeSshEngine = engine
-                engine.start(candidates, settings)
-                return
+            val poolConfig = LoadBalancePolicy.computeImadPoolConfig(settings)
+            val effectivePoolSize = when {
+                settings.pinnedServerId.isNotBlank() -> 1
+                settings.protocolMode == ProtocolMode.IMAD_SINGLE -> 1
+                settings.protocolMode == ProtocolMode.IMAD_MAX_POOL -> maxOf(poolConfig.tunnelPoolSize, 6)
+                else -> poolConfig.tunnelPoolSize
             }
 
-            val payload = app.container.serverRepository.buildEncodedServerPayload(settings)
-            val serverCount = payload.lineSequence().count { it.isNotBlank() }
-            if (serverCount == 0) {
-                throw IllegalStateException("No embedded servers available for the selected filter.")
-            }
-
-            val poolConfig = LoadBalancePolicy.computePsiphonPoolConfig(settings)
             lastLoggedTunnelCount = -1
             lastAutoReconnectMs = 0L
-            TunnelStateHolder.configureLoadBalanceTarget(poolConfig.tunnelPoolSize)
+            TunnelStateHolder.configureLoadBalanceTarget(effectivePoolSize)
 
-            activeConfigJson = buildPsiphonConfig(settings, poolConfig)
+            val candidates = if (settings.pinnedServerId.isNotBlank()) {
+                listOfNotNull(pinned)
+            } else {
+                app.container.serverRepository.servers.value
+            }
+            if (candidates.isEmpty()) {
+                throw IllegalStateException("No Imadlibrary server entries available for the selected filter.")
+            }
+
+            val shieldsBlockHttpProxy = settings.stealthAdBlockerEnabled || settings.simShieldEnabled
+            val wantsFastHttp = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                !shieldsBlockHttpProxy &&
+                (settings.httpProxyAssist || settings.protocolMode == ProtocolMode.IMAD_FAST_PATH)
+
             TunnelStateHolder.addLog(
-                "CORE",
-                "Starting LoadBalance pool=$serverCount mode=${settings.loadBalanceMode.displayName} tunnels=${poolConfig.tunnelPoolSize}x workers=${poolConfig.workerPoolSize}/${poolConfig.workerPoolMaxSize} retries=${poolConfig.maxConnectRetries} mtu=${settings.mtu} sshWin=${SSH_CHANNEL_WINDOW_PACKETS}x32KB",
+                "IMAD",
+                "Starting Imadlibrary engine (mode=${settings.protocolMode.badge}, pool=${effectivePoolSize}x, httpFastPath=$wantsFastHttp, MTU=${settings.mtu}, 2MB win) over ${candidates.size} node(s)",
             )
 
-            val tunnel = PsiphonTunnel.newPsiphonTunnel(this)
-            psiphonTunnel = tunnel
-            tunnel.setVpnMode(true)
-            tunnel.startTunneling(payload)
+            val engine = NativeSshEngine(
+                context = applicationContext,
+                protectSocket = { sock -> protect(sock) },
+                enableHttpProxy = wantsFastHttp,
+                onSocksPortReady = { port ->
+                    socksPort = port
+                    TunnelStateHolder.updateProxyPorts(socksPort = port)
+                    TunnelStateHolder.setStatus(TunnelStatus.CONNECTED)
+                    serviceScope.launch { establishVpnInterfaceIfReady() }
+                    startBandwidthSampler()
+                    val reg = TunnelStateHolder.metrics.value.activeRegion.ifBlank { "AUTO" }
+                    updateNotification(
+                        title = "NASME • ${ImadRegions.regionName(reg)}",
+                        text = if (wantsFastHttp) "Imadlibrary ${effectivePoolSize}x • HTTP Fast-Path" else "Imadlibrary ${effectivePoolSize}x • Ready",
+                    )
+                },
+                onHttpPortReady = { port ->
+                    httpPort = port
+                    if (wantsFastHttp) {
+                        TunnelStateHolder.updateProxyPorts(httpPort = port)
+                        TunnelStateHolder.addLog("PROXY", "Imadlibrary HTTP Fast-Path listening on 127.0.0.1:$port")
+                    }
+                },
+                onConnectedNode = { node, ms ->
+                    val regionDisplay = ImadRegions.regionName(node.region)
+                    val nodeLabel = if (settings.pinnedServerId.isNotBlank()) {
+                        "$regionDisplay #${node.entryIndex + 1}"
+                    } else if (effectivePoolSize > 1) {
+                        "Imad • $regionDisplay (${effectivePoolSize}x)"
+                    } else {
+                        "Imad • $regionDisplay"
+                    }
+                    TunnelStateHolder.updateServerInfo(
+                        activeRegion = node.region,
+                        activeServerIp = node.ip,
+                        activeServerLabel = nodeLabel,
+                        protocolLabel = settings.protocolMode.badge,
+                    )
+                    TunnelStateHolder.updateServerRateLimits(0L, 0L)
+                    TunnelStateHolder.addLog(
+                        "IMAD",
+                        "Connected $regionDisplay (${node.ip}) in ${ms}ms • Unlimited throughput • 2MB SSH window",
+                    )
+                },
+                onActiveTunnelCountChanged = { count ->
+                    TunnelStateHolder.updateActiveTunnelCount(count)
+                    if (count != lastLoggedTunnelCount) {
+                        lastLoggedTunnelCount = count
+                        TunnelStateHolder.addLog("LB", "Imadlibrary active pool: $count/$effectivePoolSize established")
+                    }
+                },
+                onFailoverEvent = {
+                    TunnelStateHolder.recordFailoverEvent()
+                },
+                onBytesTransferred = { sent, recv ->
+                    TunnelStateHolder.recordBytesTransferred(sent, recv)
+                    refreshBandwidthNotification(force = false)
+                },
+                onLog = { tag, msg, isErr ->
+                    TunnelStateHolder.addLog(tag, msg, isErr)
+                },
+                onDisconnected = { reason ->
+                    TunnelStateHolder.addLog("IMAD", "Disconnected: $reason", isError = true)
+                    serviceScope.launch {
+                        lifecycleMutex.withLock {
+                            if (isRunning.get()) {
+                                stopTunnelInternal(updateStatusToDisconnected = false)
+                                TunnelStateHolder.setStatus(TunnelStatus.ERROR, reason)
+                                stopForeground(STOP_FOREGROUND_REMOVE)
+                                stopSelf()
+                            }
+                        }
+                    }
+                },
+            )
+            imadEngine = engine
+            engine.start(candidates, settings, poolSizeOverride = effectivePoolSize)
         } catch (e: Exception) {
-            val msg = e.message ?: "Failed to start tunnel core"
+            val msg = e.message ?: "Failed to start Imadlibrary engine"
             TunnelStateHolder.addLog("ERROR", msg, isError = true)
             stopTunnelInternal(updateStatusToDisconnected = false)
             TunnelStateHolder.setStatus(TunnelStatus.ERROR, msg)
@@ -359,74 +341,13 @@ class PulseVpnService : VpnService(), PsiphonTunnel.HostService {
         }
     }
 
-    private fun buildPsiphonConfig(
-        settings: VpnSettings,
-        poolConfig: LoadBalancePolicy.PsiphonPoolConfig = LoadBalancePolicy.computePsiphonPoolConfig(settings),
-    ): String {
-        val dataDir = File(filesDir, "psiphon_core").apply { mkdirs() }
-        val json = JSONObject().apply {
-            put("ClientVersion", PsiphonConstants.CLIENT_VERSION)
-            put("PropagationChannelId", PsiphonConstants.PROPAGATION_CHANNEL_ID)
-            put("SponsorId", PsiphonConstants.SPONSOR_ID)
-            put("ServerEntrySignaturePublicKey", PsiphonConstants.SERVER_ENTRY_SIGNATURE_PUBLIC_KEY)
-            put("ExchangeObfuscationKey", PsiphonConstants.SERVER_ENTRY_EXCHANGE_OBFUSCATION_KEY)
-            put("DataRootDirectory", dataDir.absolutePath)
-            put("EmitDiagnosticNotices", false)
-            put("EmitDiagnosticNetworkParameters", false)
-            put("EmitBytesTransferred", true)
-            put("EmitServerAlerts", true)
-            put("EstablishTunnelTimeoutSeconds", 45)
-            put("EstablishTunnelPausePeriodSeconds", if (settings.autoReconnect) 1 else 5)
-            put("TunnelPoolSize", poolConfig.tunnelPoolSize)
-            put("ConnectionWorkerPoolSize", poolConfig.workerPoolSize)
-            put("ConnectionWorkerPoolMaxSize", poolConfig.workerPoolMaxSize)
-            put("StaggerConnectionWorkersMilliseconds", poolConfig.staggerMs)
-            put("EstablishTunnelServerAffinityGracePeriodMilliseconds", poolConfig.serverAffinityGraceMs)
-            put("SSHChannelWindowSize", SSH_CHANNEL_WINDOW_PACKETS)
-            put("TunnelWholeDevice", 0)
-            put("UseIndistinguishableTLS", true)
-            put("LocalSocksProxyPort", 0)
-            put("LocalHttpProxyPort", 0)
-            put(
-                "DNSResolverAlternateServers",
-                JSONArray().apply {
-                    put(settings.dnsProvider.primaryIp)
-                    put(settings.dnsProvider.secondaryIp)
-                    put("1.1.1.1")
-                    put("8.8.8.8")
-                    put("9.9.9.9")
-                },
-            )
-            if (settings.selectedRegion.isNotBlank() && settings.pinnedServerId.isBlank()) {
-                put("EgressRegion", settings.selectedRegion)
-            } else {
-                put("EgressRegion", "")
-            }
-            if (settings.protocolMode == com.example.data.ProtocolMode.AUTO_TURBO) {
-                // Race obfuscated low-latency transports first (proven stable, avoids DPI/stream drops).
-                val fastInitial = listOf("QUIC-OSSH", "OSSH", "SHADOWSOCKS-OSSH", "SSH", "TLS-OSSH")
-                    .filter { it in VALID_TUNNEL_PROTOCOLS }
-                put("InitialLimitTunnelProtocols", JSONArray(fastInitial))
-                put("InitialLimitTunnelProtocolsCandidateCount", maxOf(poolConfig.workerPoolSize, 8))
-            } else {
-                val validRequested = settings.protocolMode.protocols.filter { it in VALID_TUNNEL_PROTOCOLS }
-                if (validRequested.isNotEmpty()) {
-                    put("LimitTunnelProtocols", JSONArray(validRequested))
-                }
-            }
-        }
-        return json.toString()
-    }
-
     private suspend fun establishVpnInterfaceIfReady() {
         tunSetupMutex.withLock {
             if (!isRunning.get() || tunInterface != null) return
-            // Allow up to 1500ms for onListeningHttpProxyPort so Chrome / SpeedTest / OkHttp
-            // get Psiphon's fast native Go HTTP proxy instead of silently dropping back to userspace TUN.
+            val shieldsBlockHttpProxy = activeSettings.stealthAdBlockerEnabled || activeSettings.simShieldEnabled
             val wantsHttpProxy = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                activeSettings.httpProxyAssist &&
-                !activeSettings.stealthAdBlockerEnabled &&
-                !activeSettings.simShieldEnabled
+                !shieldsBlockHttpProxy &&
+                (activeSettings.httpProxyAssist || activeSettings.protocolMode == ProtocolMode.IMAD_FAST_PATH)
             var waited = 0
             while ((socksPort <= 0 || (wantsHttpProxy && httpPort <= 0)) && waited < 1500 && isRunning.get()) {
                 delay(50L)
@@ -438,7 +359,7 @@ class PulseVpnService : VpnService(), PsiphonTunnel.HostService {
             try {
                 val effectiveMtu = activeSettings.mtu.coerceIn(1280, 1500)
                 val builder = Builder()
-                    .setSession("PulseVPN")
+                    .setSession("NASME")
                     .setMtu(effectiveMtu)
                     .addAddress("10.10.10.2", 32)
                     .addRoute("0.0.0.0", 0)
@@ -455,58 +376,58 @@ class PulseVpnService : VpnService(), PsiphonTunnel.HostService {
 
                 if (wantsHttpProxy && httpPort > 0) {
                     builder.setHttpProxy(ProxyInfo.buildDirectProxy("127.0.0.1", httpPort))
-                    TunnelStateHolder.addLog("TURBO", "HTTP proxy turbo assist enabled on 127.0.0.1:$httpPort")
-                } else if (activeSettings.httpProxyAssist && (activeSettings.stealthAdBlockerEnabled || activeSettings.simShieldEnabled)) {
+                    TunnelStateHolder.addLog("TURBO", "Imadlibrary HTTP Fast-Path active on 127.0.0.1:$httpPort")
+                } else if (activeSettings.httpProxyAssist && shieldsBlockHttpProxy) {
                     TunnelStateHolder.addLog("SHIELD", "Bypassed HTTP proxy assist so browser DNS runs through AdBlocker/SIM Shield")
                 }
 
-            // Per-App Split Tunneling (forced to FULL_DEVICE while Full Protection or SIM Shield is ON)
-            val strictZeroLeak = activeSettings.fullProtectionEnabled || activeSettings.simShieldEnabled
-            val effectiveSplitMode = if (strictZeroLeak) {
-                com.example.data.SplitTunnelMode.FULL_DEVICE
-            } else {
-                activeSettings.splitTunnelMode
-            }
-            if (strictZeroLeak && activeSettings.splitTunnelMode != com.example.data.SplitTunnelMode.FULL_DEVICE) {
-                TunnelStateHolder.addLog("SHIELD", "Privacy shield forced FULL_DEVICE tunnel (zero app bypass)")
-            }
-            when (effectiveSplitMode) {
-                com.example.data.SplitTunnelMode.SELECTED_GAMES_ONLY -> {
-                    val allowed = activeSettings.selectedGamePackages
-                    var added = 0
-                    allowed.forEach { pkg ->
-                        runCatching {
-                            builder.addAllowedApplication(pkg)
-                            added++
+                // Per-App Split Tunneling (forced to FULL_DEVICE while Full Protection or SIM Shield is ON)
+                val strictZeroLeak = activeSettings.fullProtectionEnabled || activeSettings.simShieldEnabled
+                val effectiveSplitMode = if (strictZeroLeak) {
+                    SplitTunnelMode.FULL_DEVICE
+                } else {
+                    activeSettings.splitTunnelMode
+                }
+                if (strictZeroLeak && activeSettings.splitTunnelMode != SplitTunnelMode.FULL_DEVICE) {
+                    TunnelStateHolder.addLog("SHIELD", "Privacy shield forced FULL_DEVICE tunnel (zero app bypass)")
+                }
+                when (effectiveSplitMode) {
+                    SplitTunnelMode.SELECTED_GAMES_ONLY -> {
+                        val allowed = activeSettings.selectedGamePackages
+                        var added = 0
+                        allowed.forEach { pkg ->
+                            runCatching {
+                                builder.addAllowedApplication(pkg)
+                                added++
+                            }
+                        }
+                        if (added > 0) {
+                            TunnelStateHolder.addLog("GAME", "Game-Only mode active for $added app(s) — zero background lag!")
+                        } else {
+                            TunnelStateHolder.addLog("GAME", "No installed game packages selected; falling back to full-device VPN")
                         }
                     }
-                    if (added > 0) {
-                        TunnelStateHolder.addLog("GAME", "Game-Only mode active for $added app(s) — zero background lag!")
-                    } else {
-                        TunnelStateHolder.addLog("GAME", "No installed game packages selected; falling back to full-device VPN")
-                    }
-                }
-                com.example.data.SplitTunnelMode.BYPASS_SELECTED -> {
-                    val bypassed = activeSettings.selectedGamePackages
-                    var skipped = 0
-                    bypassed.forEach { pkg ->
-                        runCatching {
-                            builder.addDisallowedApplication(pkg)
-                            skipped++
+                    SplitTunnelMode.BYPASS_SELECTED -> {
+                        val bypassed = activeSettings.selectedGamePackages
+                        var skipped = 0
+                        bypassed.forEach { pkg ->
+                            runCatching {
+                                builder.addDisallowedApplication(pkg)
+                                skipped++
+                            }
+                        }
+                        if (skipped > 0) {
+                            TunnelStateHolder.addLog("GAME", "Bypassed $skipped game(s) directly to ISP for lowest native ping")
                         }
                     }
-                    if (skipped > 0) {
-                        TunnelStateHolder.addLog("GAME", "Bypassed $skipped game(s) directly to ISP for lowest native ping")
-                    }
+                    SplitTunnelMode.FULL_DEVICE -> Unit
                 }
-                com.example.data.SplitTunnelMode.FULL_DEVICE -> Unit
-            }
 
                 val pfd = builder.establish()
                     ?: throw IllegalStateException("VpnService.Builder.establish() returned null")
                 tunInterface = pfd
 
-                val poolConfig = LoadBalancePolicy.computePsiphonPoolConfig(activeSettings)
+                val poolConfig = LoadBalancePolicy.computeImadPoolConfig(activeSettings)
                 val effectiveGameUdp = if (strictZeroLeak) false else activeSettings.gameUdpDirectRelay
                 val packetBridge = TunToSocksBridge(
                     tunFd = pfd,
@@ -531,10 +452,23 @@ class PulseVpnService : VpnService(), PsiphonTunnel.HostService {
                 packetBridge.start()
                 TunnelStateHolder.addLog(
                     "TUN",
-                    "TUN active (${poolConfig.tunnelPoolSize}x pool, adBlock=${activeSettings.stealthAdBlockerEnabled}, simShield=${activeSettings.simShieldEnabled}, strictLock=$strictZeroLeak, MTU=$effectiveMtu) -> SOCKS5 :$currentSocks",
+                    "TUN active (${poolConfig.tunnelPoolSize}x Imadlibrary pool, adBlock=${activeSettings.stealthAdBlockerEnabled}, simShield=${activeSettings.simShieldEnabled}, strictLock=$strictZeroLeak, MTU=$effectiveMtu) -> SOCKS5 :$currentSocks",
                 )
             } catch (e: Exception) {
                 TunnelStateHolder.addLog("TUN", "TUN setup error: ${e.message}", isError = true)
+            }
+        }
+    }
+
+    private fun maybeTriggerPoolFailover(consecutiveFailures: Int) {
+        if (!isRunning.get()) return
+        val now = System.currentTimeMillis()
+        val elapsed = if (lastAutoReconnectMs == 0L) Long.MAX_VALUE else now - lastAutoReconnectMs
+        if (LoadBalancePolicy.shouldTriggerPoolReconnect(activeSettings.loadBalanceFailover, consecutiveFailures, elapsed)) {
+            lastAutoReconnectMs = now
+            TunnelStateHolder.addLog("LB", "Pool degraded ($consecutiveFailures failed flows) — Imadlibrary failing over to next nodes...")
+            serviceScope.launch {
+                runCatching { imadEngine?.triggerPoolFailover() }
             }
         }
     }
@@ -566,10 +500,8 @@ class PulseVpnService : VpnService(), PsiphonTunnel.HostService {
         bridge = null
         runCatching { tunInterface?.close() }
         tunInterface = null
-        runCatching { psiphonTunnel?.stop() }
-        psiphonTunnel = null
-        runCatching { nativeSshEngine?.stop() }
-        nativeSshEngine = null
+        runCatching { imadEngine?.stop() }
+        imadEngine = null
         socksPort = 0
         httpPort = 0
     }
@@ -597,210 +529,9 @@ class PulseVpnService : VpnService(), PsiphonTunnel.HostService {
         val upStr = formatRate(m.upBytesPerSec)
         val poolLabel = if (m.activeTunnelCount > 0) " • ${m.activeTunnelCount}/${m.targetTunnelCount}T" else ""
         updateNotification(
-            title = "PulseVPN • ${PsiphonConstants.regionFlag(region)} ${PsiphonConstants.regionName(region)}",
+            title = "NASME • ${ImadRegions.regionFlag(region)} ${ImadRegions.regionName(region)}",
             text = "↓ $downStr  •  ↑ $upStr$poolLabel",
         )
-    }
-
-    // ── PsiphonTunnel.HostService Callbacks ────────────────────────────────────
-
-    override fun getContext(): Context = applicationContext
-
-    override fun getPsiphonConfig(): String = activeConfigJson
-
-    override fun loadLibrary(library: String) {
-        System.loadLibrary(library)
-    }
-
-    override fun bindToDevice(fileDescriptor: Long) {
-        if (!protect(fileDescriptor.toInt())) {
-            throw PsiphonTunnel.Exception("VpnService.protect($fileDescriptor) failed")
-        }
-    }
-
-    override fun onDiagnosticMessage(message: String) {
-        val trimmed = message.trim()
-        if (trimmed.isEmpty()) return
-        if (
-            trimmed.contains("ConnectedServer", ignoreCase = true) ||
-            trimmed.contains("Tunnels", ignoreCase = true) ||
-            trimmed.contains("protocol", ignoreCase = true) ||
-            trimmed.contains("region", ignoreCase = true) ||
-            trimmed.contains("error", ignoreCase = true) ||
-            trimmed.contains("failed", ignoreCase = true)
-        ) {
-            TunnelStateHolder.addLog(
-                tag = "CORE",
-                message = trimmed.take(180),
-                isError = trimmed.contains("error", ignoreCase = true),
-            )
-        }
-        // Parse live established tunnel count from Go core Tunnels notices
-        LoadBalancePolicy.parseActiveTunnelCount(trimmed)?.let { count ->
-            TunnelStateHolder.updateActiveTunnelCount(count)
-            if (count != lastLoggedTunnelCount) {
-                lastLoggedTunnelCount = count
-                val target = activeSettings.tunnelPoolSize
-                TunnelStateHolder.addLog("LB", "Active tunnel pool: $count/$target established")
-            }
-        }
-        // Extract selected protocol if present in Go notice
-        if (trimmed.contains("TUNNEL_PROTOCOL", ignoreCase = true) || trimmed.contains("SSH") || trimmed.contains("QUIC")) {
-            val detected = when {
-                trimmed.contains("QUIC-OSSH") || trimmed.contains("QUIC") -> "QUIC-OSSH"
-                trimmed.contains("OSSH") -> "OSSH"
-                trimmed.contains("TLS-OSSH") || trimmed.contains("TLS") -> "TLS-OSSH"
-                trimmed.contains("MEEK") -> "MEEK"
-                trimmed.contains("SSH") -> "SSH"
-                else -> null
-            }
-            if (detected != null) {
-                TunnelStateHolder.updateServerInfo(protocolLabel = detected)
-            }
-        }
-    }
-
-    private fun maybeTriggerPoolFailover(consecutiveFailures: Int) {
-        if (!isRunning.get()) return
-        val now = System.currentTimeMillis()
-        val elapsed = if (lastAutoReconnectMs == 0L) Long.MAX_VALUE else now - lastAutoReconnectMs
-        if (LoadBalancePolicy.shouldTriggerPoolReconnect(activeSettings.loadBalanceFailover, consecutiveFailures, elapsed)) {
-            lastAutoReconnectMs = now
-            TunnelStateHolder.recordFailoverEvent()
-            TunnelStateHolder.addLog("LB", "Pool degraded ($consecutiveFailures failed flows) — rotating tunnels...")
-            serviceScope.launch {
-                runCatching { psiphonTunnel?.reconnectPsiphon() }
-            }
-        }
-    }
-
-    override fun onListeningSocksProxyPort(port: Int) {
-        socksPort = port
-        TunnelStateHolder.updateProxyPorts(socksPort = port)
-        TunnelStateHolder.addLog("PROXY", "SOCKS5 listening on 127.0.0.1:$port")
-        bridge?.updateSocksPort(port)
-        if (TunnelStateHolder.metrics.value.status == TunnelStatus.CONNECTED && tunInterface == null) {
-            serviceScope.launch { establishVpnInterfaceIfReady() }
-        }
-    }
-
-    override fun onListeningHttpProxyPort(port: Int) {
-        httpPort = port
-        val publishHttp = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-            activeSettings.httpProxyAssist &&
-            !activeSettings.stealthAdBlockerEnabled &&
-            !activeSettings.simShieldEnabled
-        if (publishHttp) {
-            TunnelStateHolder.updateProxyPorts(httpPort = port)
-        }
-        TunnelStateHolder.addLog("PROXY", "HTTP proxy listening on 127.0.0.1:$port (fastPath=$publishHttp)")
-    }
-
-    override fun onConnecting() {
-        val current = TunnelStateHolder.metrics.value.status
-        val next = if (current == TunnelStatus.CONNECTED || current == TunnelStatus.RECONNECTING) {
-            TunnelStatus.RECONNECTING
-        } else {
-            TunnelStatus.CONNECTING
-        }
-        if (next == TunnelStatus.RECONNECTING && current == TunnelStatus.CONNECTED) {
-            TunnelStateHolder.recordFailoverEvent()
-        }
-        TunnelStateHolder.setStatus(next)
-        updateNotification(
-            title = getString(if (next == TunnelStatus.RECONNECTING) R.string.vpn_status_reconnecting else R.string.vpn_status_connecting),
-            text = "Negotiating ${activeSettings.tunnelPoolSize}x tunnel pool...",
-        )
-    }
-
-    override fun onConnected() {
-        TunnelStateHolder.setStatus(TunnelStatus.CONNECTED)
-        val region = TunnelStateHolder.metrics.value.activeRegion.ifBlank { "AUTO" }
-        TunnelStateHolder.addLog("VPN", "Connected! Tunnel active ($region)")
-        serviceScope.launch { establishVpnInterfaceIfReady() }
-        startBandwidthSampler()
-        updateNotification(
-            title = "PulseVPN • Connected (${PsiphonConstants.regionName(region)})",
-            text = "Protected • Ready for high-speed browsing",
-        )
-    }
-
-    override fun onConnectedServerRegion(region: String) {
-        val current = TunnelStateHolder.metrics.value
-        val displayLabel = if (activeSettings.pinnedServerId.isNotBlank() && current.activeServerLabel.contains("#")) {
-            current.activeServerLabel
-        } else {
-            val regionName = PsiphonConstants.regionName(region)
-            if (activeSettings.tunnelPoolSize > 1) {
-                "Auto • $regionName (${activeSettings.tunnelPoolSize}x)"
-            } else {
-                "Auto • $regionName"
-            }
-        }
-        TunnelStateHolder.updateServerInfo(activeRegion = region, activeServerLabel = displayLabel)
-        TunnelStateHolder.addLog("REGION", "Connected server region: $displayLabel")
-    }
-
-    override fun onAvailableEgressRegions(regions: MutableList<String>) {
-        TunnelStateHolder.updateServerInfo(availableRegions = regions.toList())
-    }
-
-    override fun onClientRegion(region: String) {
-        TunnelStateHolder.updateServerInfo(clientRegion = region)
-    }
-
-    override fun onClientAddress(clientAddress: String) {
-        TunnelStateHolder.updateServerInfo(exitIp = clientAddress)
-    }
-
-    override fun onTrafficRateLimits(upstreamBytesPerSecond: Long, downstreamBytesPerSecond: Long) {
-        val safeUp = upstreamBytesPerSecond.coerceAtLeast(0L)
-        val safeDown = downstreamBytesPerSecond.coerceAtLeast(0L)
-        TunnelStateHolder.updateServerRateLimits(
-            upstreamBytesPerSecond = safeUp,
-            downstreamBytesPerSecond = safeDown,
-        )
-        if (safeUp == 0L && safeDown == 0L) {
-            TunnelStateHolder.addLog(
-                "LIMIT",
-                "Server TrafficRateLimits: UNLIMITED (up=0, down=0) • client SSH win=${SSH_CHANNEL_WINDOW_PACKETS * 32 / 1024}MB",
-            )
-        } else {
-            val downStr = if (safeDown == 0L) "∞" else String.format(Locale.US, "%.2f Mbps", (safeDown * 8.0) / 1_000_000.0)
-            val upStr = if (safeUp == 0L) "∞" else String.format(Locale.US, "%.2f Mbps", (safeUp * 8.0) / 1_000_000.0)
-            TunnelStateHolder.addLog(
-                "LIMIT",
-                "Server TrafficRateLimits CAP: ↓$downStr / ↑$upStr (raw down=$safeDown, up=$safeUp B/s)",
-                isError = true,
-            )
-        }
-    }
-
-    override fun onBytesTransferred(sent: Long, received: Long) {
-        TunnelStateHolder.recordBytesTransferred(sent, received)
-        refreshBandwidthNotification(force = false)
-    }
-
-    override fun onStartedWaitingForNetworkConnectivity() {
-        TunnelStateHolder.addLog("NET", "Waiting for network connectivity...")
-        updateNotification("PulseVPN • Waiting for network", "Will resume automatically")
-    }
-
-    override fun onStoppedWaitingForNetworkConnectivity() {
-        TunnelStateHolder.addLog("NET", "Network restored — resuming tunnel")
-    }
-
-    override fun onExiting() {
-        TunnelStateHolder.addLog("CORE", "Tunnel core exited")
-        serviceScope.launch {
-            lifecycleMutex.withLock {
-                if (isRunning.get()) {
-                    stopTunnelInternal(updateStatusToDisconnected = true)
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
-                }
-            }
-        }
     }
 
     // ── Notification Helpers ───────────────────────────────────────────────────

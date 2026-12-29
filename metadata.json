@@ -1,6 +1,6 @@
 {
-  "name": "PulseVPN",
-  "description": "High-speed multi-protocol VPN powered by verified embedded server nodes with real-time diagnostics and speed tuning.",
+  "name": "NASME",
+  "description": "High-speed one-tap VPN powered by Imadlibrary with optimal low-ping defaults, real-time speed testing, and desktop companions.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

@@ -54,10 +54,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
-import com.example.data.PsiphonConstants
 import com.example.data.ServerNode
 import com.example.ui.DashboardUiState
 import com.example.ui.ServerFilter
+import com.imad.library.ImadRegions
 import com.example.ui.theme.ElectricSky
 import com.example.ui.theme.PulseCyan
 import com.example.ui.theme.SignalAmber
@@ -91,16 +91,14 @@ fun ServersScreen(
                         ServerFilter.ONLINE -> node.online
                         ServerFilter.CLEAN -> node.online && !node.hasUsernameBug
                         ServerFilter.FAST -> node.online && node.latencyMs in 1..99
-                        ServerFilter.QUIC -> node.supportsQuic
-                        ServerFilter.TLS -> node.supportsTls
-                        ServerFilter.SHADOWSOCKS -> node.supportsShadowsocks
+                        ServerFilter.NEAR_EU -> node.online && ImadRegions.regionDistanceTierForSyria(node.region) <= 2
                     }
                     val matchesRegion = state.regionFilter.isBlank() ||
                         node.region.equals(state.regionFilter, ignoreCase = true)
                     val matchesQuery = q.isEmpty() ||
                         node.ip.contains(q) ||
                         node.region.lowercase().contains(q) ||
-                        PsiphonConstants.regionName(node.region).lowercase().contains(q) ||
+                        ImadRegions.regionName(node.region).lowercase().contains(q) ||
                         node.sshBanner.lowercase().contains(q)
                     matchesFilter && matchesRegion && matchesQuery
                 }
@@ -366,7 +364,7 @@ fun ServersScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
-                            text = "Use ${PsiphonConstants.regionFlag(r)} ${PsiphonConstants.regionName(r)} pool (${summary?.onlineCount ?: 0} online)",
+                            text = "Use ${ImadRegions.regionFlag(r)} ${ImadRegions.regionName(r)} pool (${summary?.onlineCount ?: 0} online)",
                             style = MaterialTheme.typography.titleSmall,
                             color = PulseCyan,
                         )
@@ -481,7 +479,7 @@ private fun ServerNodeRow(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text(text = PsiphonConstants.regionFlag(node.region), style = MaterialTheme.typography.titleLarge)
+                    Text(text = ImadRegions.regionFlag(node.region), style = MaterialTheme.typography.titleLarge)
                     Spacer(modifier = Modifier.width(10.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -510,7 +508,7 @@ private fun ServerNodeRow(
                         }
                         Text(
                             text = buildString {
-                                append(PsiphonConstants.regionName(node.region))
+                                append(ImadRegions.regionName(node.region))
                                 if (node.sshBanner.isNotBlank()) {
                                     append(" • ")
                                     append(node.sshBanner.removePrefix("SSH-2.0-"))
@@ -534,11 +532,9 @@ private fun ServerNodeRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (node.sshOpen) ProtocolTag("SSH:${node.sshPort}", SignalEmerald)
-                if (node.osshOpen) ProtocolTag("OSSH:${node.osshPort}", PulseCyan)
-                if (node.tlsOpen) ProtocolTag("TLS:${node.tlsPort}", ElectricSky)
-                if (node.supportsQuic) ProtocolTag("QUIC", ElectricSky)
-                if (node.supportsShadowsocks) ProtocolTag("SS", SignalAmber)
+                if (node.sshOpen) ProtocolTag("IMAD-SSH:${node.sshPort}", SignalEmerald)
+                ProtocolTag("2MB-WIN", PulseCyan)
+                ProtocolTag("HTTP-FAST", ElectricSky)
                 if (node.hasUsernameBug) {
                     Row(
                         modifier = Modifier

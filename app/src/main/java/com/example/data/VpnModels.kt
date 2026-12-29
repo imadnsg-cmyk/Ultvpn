@@ -13,56 +13,26 @@ enum class ProtocolMode(
     val displayName: String,
     val badge: String,
     val description: String,
-    val protocols: List<String>,
 ) {
-    AUTO_TURBO(
-        displayName = "Auto Turbo",
-        badge = "AUTO",
-        description = "Races QUIC, OSSH, TLS & SSH in parallel for fastest throughput",
-        protocols = emptyList(),
+    IMAD_TURBO(
+        displayName = "Imadlibrary Turbo",
+        badge = "TURBO",
+        description = "Multi-tunnel Imadlibrary SSH + 2MB window + HTTP Fast-Path",
     ),
-    NATIVE_JSCH(
-        displayName = "Native SSH (JSch)",
-        badge = "JSCH",
-        description = "Pure Java JSch engine — bypasses Psiphon library (2MB win, zero GoLog)",
-        protocols = emptyList(),
+    IMAD_SINGLE(
+        displayName = "Imadlibrary Single-IP",
+        badge = "1xIP",
+        description = "Single dedicated SSH tunnel — fixed exit IP for games & logins",
     ),
-    QUIC_UDP(
-        displayName = "QUIC / UDP",
-        badge = "QUIC",
-        description = "QUIC-OSSH over UDP — lowest latency and fastest browsing",
-        protocols = listOf("QUIC-OSSH"),
+    IMAD_FAST_PATH(
+        displayName = "Imadlibrary Direct HTTP",
+        badge = "FAST",
+        description = "Zero-overhead HTTP CONNECT fast-path for browsers & benchmarks",
     ),
-    OSSH_FAST(
-        displayName = "OSSH Fast",
-        badge = "OSSH",
-        description = "Obfuscated SSH stream — strong balance of speed & stealth",
-        protocols = listOf("OSSH"),
-    ),
-    TLS_STEALTH(
-        displayName = "TLS Stealth",
-        badge = "TLS",
-        description = "HTTPS port 443 wrapped tunnel for restricted networks",
-        protocols = listOf("TLS-OSSH"),
-    ),
-    SSH_DIRECT(
-        displayName = "SSH Direct",
-        badge = "SSH",
-        description = "Direct port 22 SSH tunnel — minimal framing overhead",
-        protocols = listOf("SSH"),
-    ),
-    MEEK_BYPASS(
-        displayName = "Meek Bypass",
-        badge = "MEEK",
-        description = "HTTP/HTTPS/QUIC Meek fallback when direct ports are blocked",
-        protocols = listOf(
-            "UNFRONTED-MEEK-HTTPS-OSSH",
-            "UNFRONTED-MEEK-SESSION-TICKET-OSSH",
-            "UNFRONTED-MEEK-OSSH",
-            "FRONTED-MEEK-HTTPS-OSSH",
-            "FRONTED-MEEK-QUIC-OSSH",
-            "FRONTED-MEEK-OSSH",
-        ),
+    IMAD_MAX_POOL(
+        displayName = "Imadlibrary Max Pool",
+        badge = "6x",
+        description = "Up to 6 parallel SSH tunnels with instant automatic failover",
     ),
 }
 
@@ -230,17 +200,42 @@ data class AirNodeResult(
     companion object {
         fun computeScore(avgMs: Double, jitterMs: Double, lossCount: Int): Double =
             avgMs + (jitterMs * 2.0) + (lossCount * 50.0)
+
+        fun computeGameScore(
+            avgMs: Double,
+            jitterMs: Double,
+            p95SpreadMs: Double,
+            lossCount: Int,
+        ): Double = avgMs + (jitterMs * 3.0) + (p95SpreadMs * 1.5) + (lossCount * 100.0)
     }
+}
+
+/**
+ * Target-Aware game server hubs (ExitLag-style):
+ * Routes through SSH nodes co-located with the game server city rather than just nearest to client.
+ */
+enum class GameTargetRegion(
+    val label: String,
+    val flag: String,
+    val primaryRegion: String,
+    val fallbackRegions: List<String>,
+) {
+    EU_FRANKFURT("Frankfurt", "🇩🇪", "DE", listOf("DE", "NL", "CH", "AT")),
+    EU_PARIS("Paris", "🇫🇷", "FR", listOf("FR", "BE", "ES", "IT")),
+    EU_LONDON("London", "🇬🇧", "GB", listOf("GB", "IE", "NL")),
+    ME_LOWEST("ME / Low", "🌍", "DE", listOf("DE", "IT", "AT", "RS", "FR")),
+    NA_EAST("US East", "🇺🇸", "US", listOf("US", "CA")),
+    ASIA_SG("Asia SG", "🇸🇬", "SG", listOf("SG", "JP", "IN", "ID")),
 }
 
 data class VpnSettings(
     val selectedRegion: String = "", // empty = Fastest Auto (races all clean nodes; nearby EU wins naturally)
     val pinnedServerId: String = "", // empty = pool mode
-    val protocolMode: ProtocolMode = ProtocolMode.AUTO_TURBO,
+    val protocolMode: ProtocolMode = ProtocolMode.IMAD_TURBO,
     val speedProfile: SpeedProfile = SpeedProfile.BALANCED,
     val dnsProvider: DnsProvider = DnsProvider.CLOUDFLARE,
     val workerPoolSize: Int = 10, // Optimal workers without saturating 4G cellular uplink
-    val tunnelPoolSize: Int = 2, // 2x multipath: proven 109ms loaded latency without uplink congestion
+    val tunnelPoolSize: Int = 2, // 2x multipath: proven low loaded latency without uplink congestion
     val loadBalanceMode: LoadBalanceMode = LoadBalanceMode.BALANCED,
     val loadBalanceFailover: Boolean = true, // Retries stalled TCP flows across healthy pool tunnels
     val mtu: Int = 1320, // Syria Telecom & 4G/LTE safe MTU (avoids outer tunnel fragmentation)
@@ -260,7 +255,7 @@ data class VpnSettings(
     val isSmartAuto: Boolean
         get() = selectedRegion.isBlank() &&
             pinnedServerId.isBlank() &&
-            protocolMode == ProtocolMode.AUTO_TURBO &&
+            protocolMode == ProtocolMode.IMAD_TURBO &&
             splitTunnelMode == SplitTunnelMode.FULL_DEVICE &&
             mtu == 1320 &&
             tunnelPoolSize == 2 &&
@@ -269,6 +264,9 @@ data class VpnSettings(
             enableDnsCache &&
             !gameUdpDirectRelay &&
             onlyCleanEntries &&
+            httpProxyAssist &&
+            !stealthAdBlockerEnabled &&
+            !simShieldEnabled &&
             autoReconnect
 }
 

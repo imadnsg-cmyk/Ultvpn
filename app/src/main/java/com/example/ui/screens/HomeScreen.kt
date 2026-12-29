@@ -52,9 +52,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.GameProfile
 import com.example.data.PoolHealth
-import com.example.data.PsiphonConstants
 import com.example.data.SpeedProfile
 import com.example.data.TunnelStatus
+import com.imad.library.ImadRegions
 import com.example.ui.DashboardUiState
 import com.example.ui.components.Formatters
 import com.example.ui.components.LiveThroughputSparkline
@@ -163,7 +163,7 @@ fun HomeScreen(
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     Text(
-                        text = "PulseVPN",
+                        text = "NASME",
                         style = MaterialTheme.typography.headlineMedium,
                         color = MaterialTheme.colorScheme.onBackground,
                     )
@@ -199,12 +199,12 @@ fun HomeScreen(
             // Subtitle status strip
             Text(
                 text = when (metrics.status) {
-                    TunnelStatus.CONNECTED -> "${metrics.activeProtocolLabel.ifBlank { state.settings.protocolMode.badge }} • ${state.settings.tunnelPoolSize}x multipath • MTU ${state.settings.mtu} • DNS hits ${metrics.dnsCacheHits}"
-                    TunnelStatus.CONNECTING -> "Racing ${state.settings.workerPoolSize}x workers across ${state.cleanOnlineServers} clean nodes..."
-                    TunnelStatus.RECONNECTING -> "Re-establishing fastest encrypted route..."
-                    TunnelStatus.STOPPING -> "Closing tunnel cleanly..."
-                    TunnelStatus.ERROR -> "Connection failed — tap orb to retry"
-                    TunnelStatus.DISCONNECTED -> "${state.cleanOnlineServers} clean servers • ${state.settings.tunnelPoolSize}x multipath • MTU ${state.settings.mtu}"
+                    TunnelStatus.CONNECTED -> "Connected • Fast & encrypted (${state.settings.tunnelPoolSize}x auto)"
+                    TunnelStatus.CONNECTING -> "Finding the fastest server for you..."
+                    TunnelStatus.RECONNECTING -> "Reconnecting to fastest route..."
+                    TunnelStatus.STOPPING -> "Disconnecting..."
+                    TunnelStatus.ERROR -> "Connection failed — tap button to retry"
+                    TunnelStatus.DISCONNECTED -> "Optimized automatically — just tap Connect"
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -231,23 +231,23 @@ fun HomeScreen(
                         else SignalAmber.copy(alpha = 0.55f),
                     ),
                 ) {
-                Text(
-                    text = when {
-                        state.settings.splitTunnelMode == com.example.data.SplitTunnelMode.SELECTED_GAMES_ONLY ->
-                            "GAMES ONLY • Other apps bypass VPN (tap for Auto)"
-                        state.settings.isSmartAuto ->
-                            "TURBO ZERO-LEAK • Nearest EU • 2x Pool • MTU 1320"
-                        else ->
-                            "Custom mode • Tap to restore Smart Auto"
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (state.settings.isSmartAuto &&
-                        state.settings.splitTunnelMode != com.example.data.SplitTunnelMode.SELECTED_GAMES_ONLY
-                    ) SignalEmerald else SignalAmber,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                    Text(
+                        text = when {
+                            state.settings.splitTunnelMode == com.example.data.SplitTunnelMode.SELECTED_GAMES_ONLY ->
+                                "GAMES ONLY • Tap to restore Best Auto"
+                            state.settings.isSmartAuto ->
+                                "✓ Best Auto Settings Active"
+                            else ->
+                                "Custom mode • Tap for Best Auto"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (state.settings.isSmartAuto &&
+                            state.settings.splitTunnelMode != com.example.data.SplitTunnelMode.SELECTED_GAMES_ONLY
+                        ) SignalEmerald else SignalAmber,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
 
@@ -361,7 +361,7 @@ fun HomeScreen(
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = PsiphonConstants.regionFlag(displayRegionCode),
+                                text = ImadRegions.regionFlag(displayRegionCode),
                                 style = MaterialTheme.typography.headlineMedium,
                             )
                         }
@@ -370,8 +370,8 @@ fun HomeScreen(
                             Text(
                                 text = when {
                                     metrics.status == TunnelStatus.CONNECTED && metrics.activeServerLabel.isNotBlank() -> metrics.activeServerLabel
-                                    pinnedNode != null -> "${PsiphonConstants.regionName(pinnedNode.region)} #${pinnedNode.entryIndex + 1}"
-                                    else -> PsiphonConstants.regionName(displayRegionCode)
+                                    pinnedNode != null -> "${ImadRegions.regionName(pinnedNode.region)} #${pinnedNode.entryIndex + 1}"
+                                    else -> ImadRegions.regionName(displayRegionCode)
                                 },
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onSurface,
@@ -410,50 +410,6 @@ fun HomeScreen(
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(16.dp),
                         )
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(14.dp))
-
-            // Quick Speed Profile Switcher
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                SpeedProfile.entries.forEach { profile ->
-                    val selected = state.settings.speedProfile == profile
-                    Surface(
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 52.dp)
-                            .clickable { onSelectProfile(profile) }
-                            .testTag("profile_${profile.name.lowercase()}"),
-                        shape = MaterialTheme.shapes.small,
-                        color = if (selected) MaterialTheme.colorScheme.primaryContainer
-                        else MaterialTheme.colorScheme.surfaceContainer,
-                        border = BorderStroke(
-                            1.dp,
-                            if (selected) PulseCyan else MaterialTheme.colorScheme.outlineVariant,
-                        ),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                        ) {
-                            Text(
-                                text = profile.displayName,
-                                style = MaterialTheme.typography.labelLarge,
-                                color = if (selected) PulseCyan else MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                            )
-                            Text(
-                                text = "${profile.defaultWorkers}x workers",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                            )
-                        }
                     }
                 }
             }
@@ -529,73 +485,6 @@ fun HomeScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
-
-            // Multi-Connection Load Balancer Live Status Card
-            val lbAccent = when (metrics.poolHealth) {
-                PoolHealth.HEALTHY -> SignalEmerald
-                PoolHealth.DEGRADED -> SignalAmber
-                PoolHealth.WARMING -> ElectricSky
-                PoolHealth.SINGLE -> PulseCyan
-                PoolHealth.OFFLINE -> MaterialTheme.colorScheme.onSurfaceVariant
-            }
-            val lbTarget = if (metrics.status == TunnelStatus.CONNECTED) metrics.targetTunnelCount else state.settings.tunnelPoolSize
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 56.dp)
-                    .clickable(onClick = onOpenSettings)
-                    .testTag("home_load_balance_card"),
-                shape = MaterialTheme.shapes.small,
-                color = MaterialTheme.colorScheme.surfaceContainer,
-                border = BorderStroke(
-                    1.dp,
-                    if (metrics.status == TunnelStatus.CONNECTED) lbAccent.copy(alpha = 0.45f)
-                    else MaterialTheme.colorScheme.outlineVariant,
-                ),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                        Text(
-                            text = "LOAD BALANCER • ${state.settings.loadBalanceMode.displayName.uppercase()}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = if (metrics.status == TunnelStatus.CONNECTED) {
-                                "${metrics.activeTunnelCount}/$lbTarget tunnels • ${metrics.activeTcpFlows} flows • ${metrics.retriedTcpFlows} retries"
-                            } else {
-                                "$lbTarget parallel tunnel(s) • Failover ${if (state.settings.loadBalanceFailover) "ON" else "OFF"} • Tap to tune"
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = lbAccent.copy(alpha = 0.14f),
-                        border = BorderStroke(1.dp, lbAccent.copy(alpha = 0.4f)),
-                    ) {
-                        Text(
-                            text = if (metrics.status == TunnelStatus.CONNECTED) metrics.poolHealth.label else state.settings.loadBalanceMode.badge,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = lbAccent,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                        )
-                    }
-                }
-            }
-
             Spacer(modifier = Modifier.height(12.dp))
 
             // Quick Priority Game Boost Row (PUBG Mobile & Wild Rift)
@@ -642,7 +531,7 @@ fun HomeScreen(
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
-                                        text = if (active) "BOOSTED • ${game.recommendedRegion}" else "Tap • ${PsiphonConstants.regionFlag(game.recommendedRegion)} ${game.recommendedRegion} • ${game.recommendedMtu}",
+                                        text = if (active) "BOOSTED • ${game.recommendedRegion}" else "Tap • ${ImadRegions.regionFlag(game.recommendedRegion)} ${game.recommendedRegion} • ${game.recommendedMtu}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = if (active) SignalEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
@@ -737,7 +626,7 @@ fun HomeScreen(
             Spacer(modifier = Modifier.height(14.dp))
 
             Text(
-                text = "تطوير: عماد الدين النسمة • PulseVPN Gaming Engine",
+                text = "تطوير: عماد الدين النسمة • NASME Engine",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
             )

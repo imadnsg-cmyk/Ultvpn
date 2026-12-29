@@ -10,8 +10,8 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import androidx.annotation.RequiresApi
 import com.example.R
-import com.example.data.PsiphonConstants
 import com.example.data.TunnelStatus
+import com.imad.library.ImadRegions
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -139,7 +139,7 @@ class PulseVpnTileService : TileService() {
         val status = overrideStatus ?: m.status
         val regionCode = m.activeRegion.ifBlank { "" }
         val regionLabel = if (regionCode.isNotBlank() && regionCode != "AUTO") {
-            PsiphonConstants.regionName(regionCode)
+            ImadRegions.regionName(regionCode)
         } else {
             getString(R.string.vpn_status_connected)
         }

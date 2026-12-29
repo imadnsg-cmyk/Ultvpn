@@ -1,13 +1,9 @@
-package com.example.data
+package com.imad.library
 
-object PsiphonConstants {
-    // Exact values extracted from imadnsh/Psiphone_copy EmbeddedValues.java
-    const val CLIENT_VERSION = "453"
-    const val SPONSOR_ID = "1BC527D3D09985CF"
-    const val PROPAGATION_CHANNEL_ID = "92AACC5BABE0944C"
-    const val SERVER_ENTRY_SIGNATURE_PUBLIC_KEY = "sHuUVTWaRyh5pZwy4UguSgkwmBe0EHtJJkoF5WrxmvA="
-    const val SERVER_ENTRY_EXCHANGE_OBFUSCATION_KEY = "DpXzloJk1Hw6aSzmKKky0xcahsEHubch81Mi6K0XMlU="
-
+/**
+ * Region metadata, emoji flags, and Syria-nearest routing tiers bundled inside Imadlibrary.
+ */
+object ImadRegions {
     data class RegionInfo(val name: String, val flag: String)
 
     val REGIONS: Map<String, RegionInfo> = mapOf(
@@ -44,4 +40,12 @@ object PsiphonConstants {
 
     fun regionFlag(code: String): String =
         if (code.isBlank()) "⚡" else REGIONS[code.uppercase()]?.flag ?: "🌐"
+
+    fun regionDistanceTierForSyria(region: String): Int = when (region.uppercase()) {
+        "IT", "RS", "RO", "AT" -> 0
+        "DE", "CZ", "CH", "FR", "NL" -> 1
+        "ES", "PL", "BE", "DK" -> 2
+        "GB", "NO", "SE", "FI", "IE", "LT" -> 3
+        else -> 4
+    }
 }

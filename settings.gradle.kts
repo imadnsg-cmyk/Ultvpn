@@ -19,15 +19,10 @@ dependencyResolutionManagement {
   repositories {
     google()
     mavenCentral()
-    maven {
-      url = uri("https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core-Android-library/master")
-      content {
-        includeGroup("ca.psiphon")
-      }
-    }
   }
 }
 
-rootProject.name = "PulseVPN"
+rootProject.name = "NASME"
 
 include(":app")
+include(":imadlibrary")

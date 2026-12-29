@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">PulseVPN</string>
+    <string name="app_name">NASME</string>
     <string name="vpn_notification_channel_name">VPN Connection</string>
     <string name="vpn_notification_channel_desc">Shows live tunnel status, server region, and throughput speeds</string>
     <string name="vpn_status_disconnected">Disconnected</string>
@@ -22,12 +22,12 @@
     <string name="cd_refresh_servers">Probe all servers</string>
     <string name="cd_search_servers">Search servers</string>
     <string name="cd_clear_search">Clear search</string>
-    <string name="cd_app_emblem">PulseVPN shield emblem</string>
+    <string name="cd_app_emblem">NASME shield emblem</string>
     <string name="cd_server_status">Server reachability status</string>
     <string name="cd_back">Navigate back</string>
     <string name="cd_open_speed">Open speed test</string>
     <string name="cd_widget_status">VPN protection status</string>
-    <string name="widget_description">One-tap PulseVPN quick connect and live server status widget.</string>
-    <string name="qs_tile_label">PulseVPN</string>
+    <string name="widget_description">One-tap NASME quick connect and live server status widget.</string>
+    <string name="qs_tile_label">NASME</string>
     <string name="qs_tile_subtitle_off">Tap to connect</string>
 </resources>

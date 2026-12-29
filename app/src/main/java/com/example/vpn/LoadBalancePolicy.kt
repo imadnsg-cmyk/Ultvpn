@@ -5,12 +5,8 @@ import com.example.data.PoolHealth
 import com.example.data.VpnSettings
 
 /**
- * Pure-Kotlin policy engine governing Psiphon multi-connection tunnel pooling,
- * diagnostic notice parsing, health grading, and automatic failover backoff.
- *
- * Note: Client-side multi-tunnel pooling distributes concurrent TCP flows across
- * multiple Psiphon servers to bypass per-connection throttling and recover quickly
- * from dead/slow nodes. It cannot exceed the physical bandwidth ceiling of the ISP line.
+ * Policy engine governing Imadlibrary multi-connection tunnel pooling,
+ * health grading, and automatic failover backoff.
  */
 object LoadBalancePolicy {
 
@@ -21,10 +17,7 @@ object LoadBalancePolicy {
     const val FAILURE_RECONNECT_THRESHOLD = 6
     const val RECONNECT_COOLDOWN_MS = 25_000L
 
-    private val JSON_COUNT_REGEX = Regex(""""count"\s*:\s*(\d+)""")
-    private val ESTABLISHED_COUNT_REGEX = Regex("""establishedTunnelsCount["']?\s*[:=]\s*(\d+)""", RegexOption.IGNORE_CASE)
-
-    data class PsiphonPoolConfig(
+    data class ImadPoolConfig(
         val tunnelPoolSize: Int,
         val workerPoolSize: Int,
         val workerPoolMaxSize: Int,
@@ -33,13 +26,12 @@ object LoadBalancePolicy {
         val staggerMs: Int,
     )
 
-    fun computePsiphonPoolConfig(settings: VpnSettings): PsiphonPoolConfig {
+    fun computeImadPoolConfig(settings: VpnSettings): ImadPoolConfig {
         val tunnels = settings.tunnelPoolSize.coerceIn(MIN_TUNNELS, MAX_TUNNELS)
         val workers = settings.workerPoolSize
             .coerceAtLeast(tunnels * 2)
             .coerceIn(MIN_WORKERS, MAX_WORKERS)
         val maxWorkers = maxOf(workers, 16)
-        // Keep strong affinity to fast nearby EU servers on 1x/2x while still failing over cleanly.
         val affinityGraceMs = when {
             tunnels >= 4 -> 500
             tunnels >= 2 -> 1500
@@ -51,33 +43,14 @@ object LoadBalancePolicy {
             tunnels >= 2 -> 1
             else -> 1
         }
-        val staggerMs = if (tunnels >= 4) 0 else 0
-        return PsiphonPoolConfig(
+        return ImadPoolConfig(
             tunnelPoolSize = tunnels,
             workerPoolSize = workers,
             workerPoolMaxSize = maxWorkers,
             serverAffinityGraceMs = affinityGraceMs,
             maxConnectRetries = maxRetries,
-            staggerMs = staggerMs,
+            staggerMs = 0,
         )
-    }
-
-    /**
-     * Parses the live count of established Psiphon tunnels from diagnostic notices emitted
-     * by psiphon-tunnel-core (e.g. `Tunnels: {"count":3}` or `{"noticeType":"Tunnels","data":{"count":3}}`).
-     */
-    fun parseActiveTunnelCount(diagnosticMessage: String): Int? {
-        val trimmed = diagnosticMessage.trim()
-        if (trimmed.isEmpty()) return null
-        if (trimmed.contains("Tunnels", ignoreCase = true) && !trimmed.contains("Exiting", ignoreCase = true)) {
-            JSON_COUNT_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
-                return it.coerceIn(0, MAX_TUNNELS * 2)
-            }
-        }
-        ESTABLISHED_COUNT_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
-            return it.coerceIn(0, MAX_TUNNELS * 2)
-        }
-        return null
     }
 
     fun computePoolHealth(

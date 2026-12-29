@@ -39,12 +39,13 @@ class VpnSettingsRepository(private val context: Context) {
         val FULL_PROTECTION_ENABLED = booleanPreferencesKey("full_protection_enabled")
         val STEALTH_AD_BLOCKER_ENABLED = booleanPreferencesKey("stealth_ad_blocker_enabled")
         val SIM_SHIELD_ENABLED = booleanPreferencesKey("sim_shield_enabled")
+        val BEST_DEFAULTS_V2 = booleanPreferencesKey("best_defaults_v2_applied")
     }
 
     val settingsFlow: Flow<VpnSettings> = context.vpnPrefsDataStore.data.map { prefs ->
         val proto = prefs[Keys.PROTOCOL_MODE]?.let { name ->
             runCatching { ProtocolMode.valueOf(name) }.getOrNull()
-        } ?: ProtocolMode.AUTO_TURBO
+        } ?: ProtocolMode.IMAD_TURBO
 
         val profile = prefs[Keys.SPEED_PROFILE]?.let { name ->
             runCatching { SpeedProfile.valueOf(name) }.getOrNull()
@@ -180,23 +181,19 @@ class VpnSettingsRepository(private val context: Context) {
 
     suspend fun applyGameBoostPreset(game: GameProfile, bestServerId: String?, bestRegion: String) {
         context.vpnPrefsDataStore.edit { prefs ->
-            // AUTO_TURBO races valid Psiphon protocols without failing on unsupported names.
-            // SINGLE (1x tunnel) guarantees Login + Lobby + Gateway share ONE identical EU exit IP
+            // IMAD_SINGLE guarantees Login + Lobby + Gateway share ONE identical EU exit IP
             // (prevents Riot Wild Rift Error 100013 caused by mid-session IP switching).
-            prefs[Keys.PROTOCOL_MODE] = ProtocolMode.AUTO_TURBO.name
+            prefs[Keys.PROTOCOL_MODE] = ProtocolMode.IMAD_SINGLE.name
             prefs[Keys.SPEED_PROFILE] = SpeedProfile.LOW_LATENCY.name
             prefs[Keys.WORKER_POOL_SIZE] = 10
             prefs[Keys.TUNNEL_POOL_SIZE] = 1
             prefs[Keys.LOAD_BALANCE_MODE] = LoadBalanceMode.SINGLE.name
             prefs[Keys.MTU] = game.recommendedMtu.coerceIn(1320, 1500)
             prefs[Keys.ENABLE_DNS_CACHE] = true
-            // Disable direct UDP bypass for geo-blocked games (especially Wild Rift) so real
-            // Syrian IP is NEVER leaked to game matchmaking/gateway servers.
             prefs[Keys.GAME_UDP_DIRECT_RELAY] = false
             prefs[Keys.ACTIVE_GAME_NAME] = game.name
             prefs[Keys.SELECTED_REGION] = bestRegion
             prefs[Keys.PINNED_SERVER_ID] = bestServerId ?: ""
-            // Keep FULL_DEVICE split tunnel so all apps (and Google Play auth) stay protected inside the VPN.
             prefs[Keys.SPLIT_TUNNEL_MODE] = SplitTunnelMode.FULL_DEVICE.name
             if (game.installedPackage != null) {
                 val current = prefs[Keys.SELECTED_GAME_PACKAGES] ?: emptySet()
@@ -207,6 +204,40 @@ class VpnSettingsRepository(private val context: Context) {
 
     suspend fun clearActiveGame() {
         context.vpnPrefsDataStore.edit { it[Keys.ACTIVE_GAME_NAME] = "" }
+    }
+
+    /**
+     * Dedicated one-tap Game Connect preset: locks the AIR-selected lowest-jitter node
+     * with fixed Single-IP (zero mid-match IP switching), Zero-Leak UDP OFF, and MTU 1320.
+     */
+    suspend fun applyGameConnectPreset(
+        bestServerId: String?,
+        bestRegion: String,
+        dnsProvider: DnsProvider = DnsProvider.CLOUDFLARE,
+        label: String = "Game Connect",
+    ) {
+        context.vpnPrefsDataStore.edit { prefs ->
+            prefs[Keys.PROTOCOL_MODE] = ProtocolMode.IMAD_SINGLE.name
+            prefs[Keys.SPEED_PROFILE] = SpeedProfile.LOW_LATENCY.name
+            prefs[Keys.DNS_PROVIDER] = dnsProvider.name
+            prefs[Keys.WORKER_POOL_SIZE] = 10
+            prefs[Keys.TUNNEL_POOL_SIZE] = 1
+            prefs[Keys.LOAD_BALANCE_MODE] = LoadBalanceMode.SINGLE.name
+            prefs[Keys.LOAD_BALANCE_FAILOVER] = true
+            prefs[Keys.MTU] = 1320
+            prefs[Keys.ENABLE_DNS_CACHE] = true
+            prefs[Keys.GAME_UDP_DIRECT_RELAY] = false
+            prefs[Keys.SPLIT_TUNNEL_MODE] = SplitTunnelMode.FULL_DEVICE.name
+            prefs[Keys.ONLY_CLEAN_ENTRIES] = true
+            prefs[Keys.HTTP_PROXY_ASSIST] = true
+            prefs[Keys.AUTO_RECONNECT] = true
+            prefs[Keys.FULL_PROTECTION_ENABLED] = false
+            prefs[Keys.STEALTH_AD_BLOCKER_ENABLED] = false
+            prefs[Keys.SIM_SHIELD_ENABLED] = false
+            prefs[Keys.ACTIVE_GAME_NAME] = label
+            prefs[Keys.SELECTED_REGION] = bestRegion
+            prefs[Keys.PINNED_SERVER_ID] = bestServerId ?: ""
+        }
     }
 
     suspend fun setOnlyCleanEntries(enabled: Boolean) {
@@ -234,16 +265,23 @@ class VpnSettingsRepository(private val context: Context) {
     }
 
     /**
-     * One-tap Syria Low-Jitter & Speed Smart Auto preset:
-     * - Prioritizes Syria-nearest EU hubs (IT/RS/RO/AT/DE/NL) over distant UK/US
-     * - Direct protocols only (QUIC-OSSH / OSSH / TLS-OSSH / SSH) + DisableCompression
-     * - 2x multipath pool + 10x workers + MTU 1320 (prevents 4G fragmentation & uplink bloat)
+     * Applies optimal low-ping/high-speed defaults once for users upgrading from older versions.
+     */
+    suspend fun ensureBestDefaultsOnce() {
+        val already = context.vpnPrefsDataStore.data.map { it[Keys.BEST_DEFAULTS_V2] == true }.first()
+        if (!already) {
+            applySyriaSmartAuto()
+        }
+    }
+
+    /**
+     * One-tap Best Auto preset powered by Imadlibrary (lowest jitter, HTTP Fast-Path, Zero-Leak).
      */
     suspend fun applySyriaSmartAuto() {
         context.vpnPrefsDataStore.edit { prefs ->
             prefs[Keys.SELECTED_REGION] = ""
             prefs[Keys.PINNED_SERVER_ID] = ""
-            prefs[Keys.PROTOCOL_MODE] = ProtocolMode.AUTO_TURBO.name
+            prefs[Keys.PROTOCOL_MODE] = ProtocolMode.IMAD_TURBO.name
             prefs[Keys.SPEED_PROFILE] = SpeedProfile.BALANCED.name
             prefs[Keys.DNS_PROVIDER] = DnsProvider.CLOUDFLARE.name
             prefs[Keys.WORKER_POOL_SIZE] = 10
@@ -258,6 +296,10 @@ class VpnSettingsRepository(private val context: Context) {
             prefs[Keys.ONLY_CLEAN_ENTRIES] = true
             prefs[Keys.HTTP_PROXY_ASSIST] = true
             prefs[Keys.AUTO_RECONNECT] = true
+            prefs[Keys.FULL_PROTECTION_ENABLED] = false
+            prefs[Keys.STEALTH_AD_BLOCKER_ENABLED] = false
+            prefs[Keys.SIM_SHIELD_ENABLED] = false
+            prefs[Keys.BEST_DEFAULTS_V2] = true
         }
     }
 }

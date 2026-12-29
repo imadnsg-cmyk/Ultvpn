@@ -255,6 +255,7 @@ private fun PulseVpnRoot(
                     state = state,
                     viewModel = viewModel,
                     onToggleConnect = onToggleConnect,
+                    onRequestStartVpn = requestStartVpn,
                     onSwitchTab = { currentTab = it },
                     modifier = Modifier.weight(1f),
                 )
@@ -305,6 +306,7 @@ private fun PulseVpnRoot(
                     state = state,
                     viewModel = viewModel,
                     onToggleConnect = onToggleConnect,
+                    onRequestStartVpn = requestStartVpn,
                     onSwitchTab = { currentTab = it },
                     modifier = Modifier
                         .fillMaxSize()
@@ -321,6 +323,7 @@ private fun TabContent(
     state: com.example.ui.DashboardUiState,
     viewModel: MainViewModel,
     onToggleConnect: () -> Unit,
+    onRequestStartVpn: () -> Unit,
     onSwitchTab: (AppTab) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -339,6 +342,13 @@ private fun TabContent(
             )
             AppTab.GAMES -> GamesScreen(
                 state = state,
+                onGameConnect = { target ->
+                    viewModel.gameConnect(
+                        target = target,
+                        onReadyToStart = onRequestStartVpn,
+                    )
+                },
+                onDisconnect = { viewModel.stopVpn() },
                 onRunAirProbe = { region -> viewModel.runAirProbe(region) },
                 onToggleUdpRelay = { viewModel.setGameUdpDirectRelay(it) },
                 onSelectSplitMode = { viewModel.setSplitTunnelMode(it) },

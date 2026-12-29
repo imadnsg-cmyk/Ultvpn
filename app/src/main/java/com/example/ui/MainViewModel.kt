@@ -9,6 +9,7 @@ import com.example.data.AirNodeResult
 import com.example.data.DnsProvider
 import com.example.data.GameCatalog
 import com.example.data.GameProfile
+import com.example.data.GameTargetRegion
 import com.example.data.LoadBalanceMode
 import com.example.data.ProbeProgress
 import com.example.data.ProtocolMode
@@ -23,6 +24,8 @@ import com.example.data.TunnelStatus
 import com.example.data.VpnSettings
 import com.example.vpn.PulseVpnService
 import com.example.vpn.TunnelStateHolder
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -36,9 +39,7 @@ enum class ServerFilter(val label: String) {
     ONLINE("Online"),
     CLEAN("Clean"),
     FAST("<100ms"),
-    QUIC("QUIC"),
-    TLS("TLS"),
-    SHADOWSOCKS("SS"),
+    NEAR_EU("Near EU"),
 }
 
 data class DashboardUiState(
@@ -125,6 +126,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch {
+            settingsRepo.ensureBestDefaultsOnce()
             serverRepo.ensureLoaded()
             gamesList.value = GameCatalog.detectInstalled(getApplication())
         }
@@ -157,11 +159,80 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val top = results.first()
                     TunnelStateHolder.addLog(
                         "AIR",
-                        "Best gaming node: ${top.region} ${top.ip} (avg=${String.format(Locale.US, "%.1f", top.avgMs)}ms, jitter=${String.format(Locale.US, "%.1f", top.jitterMs)}ms, loss=${top.lossCount}/5)",
+                        "Best gaming node: ${top.region} ${top.ip} (avg=${String.format(Locale.US, "%.1f", top.avgMs)}ms, jitter=${String.format(Locale.US, "%.1f", top.jitterMs)}ms, loss=${top.lossCount}/10)",
                     )
                 }
             } finally {
                 isRunningAir.value = false
+            }
+        }
+    }
+
+    /**
+     * One-tap Target-Aware Game Connect: races Anycast DNS (1.1.1.1 / 8.8.8.8 / 9.9.9.9)
+     * in parallel with a 10-probe AIR scan prioritized on the target game server city,
+     * pins the most stable node (zero mid-match IP switching, zero leak), and connects immediately.
+     */
+    fun gameConnect(
+        target: GameTargetRegion = GameTargetRegion.EU_FRANKFURT,
+        onReadyToStart: () -> Unit,
+    ) {
+        if (isRunningAir.value) return
+        viewModelScope.launch {
+            isRunningAir.value = true
+            try {
+                val (results, dnsWinner) = coroutineScope {
+                    val probeDeferred = async {
+                        serverRepo.runAirGamingProbe(
+                            preferredRegion = target.primaryRegion,
+                            maxCandidates = 20,
+                            samplesPerNode = 10,
+                            targetRegions = target.fallbackRegions,
+                        )
+                    }
+                    val dnsDeferred = async {
+                        serverRepo.raceFastestDns()
+                    }
+                    probeDeferred.await() to dnsDeferred.await()
+                }
+                val (bestDns, dnsMs) = dnsWinner
+                val dnsNote = if (dnsMs > 0) "${bestDns.displayName} ${dnsMs}ms" else bestDns.displayName
+                TunnelStateHolder.setAirResults(results)
+                val top = results.firstOrNull()
+                if (top != null) {
+                    settingsRepo.applyGameConnectPreset(
+                        bestServerId = top.serverId,
+                        bestRegion = top.region,
+                        dnsProvider = bestDns,
+                        label = "Game • ${target.label}",
+                    )
+                    TunnelStateHolder.addLog(
+                        "GAME",
+                        "Game Connect (${target.label}) locked ${top.region} ${top.ip} (avg=${String.format(Locale.US, "%.1f", top.avgMs)}ms, jitter=${String.format(Locale.US, "%.2f", top.jitterMs)}ms, loss=${top.lossCount}/10) • DNS $dnsNote",
+                    )
+                } else {
+                    settingsRepo.applyGameConnectPreset(
+                        bestServerId = null,
+                        bestRegion = target.primaryRegion,
+                        dnsProvider = bestDns,
+                        label = "Game • ${target.label}",
+                    )
+                    TunnelStateHolder.addLog(
+                        "GAME",
+                        "Game Connect (${target.label}) using ${target.primaryRegion} • DNS $dnsNote",
+                    )
+                }
+            } finally {
+                isRunningAir.value = false
+            }
+            val status = TunnelStateHolder.metrics.value.status
+            if (status == TunnelStatus.CONNECTED ||
+                status == TunnelStatus.CONNECTING ||
+                status == TunnelStatus.RECONNECTING
+            ) {
+                PulseVpnService.sendRestart(getApplication())
+            } else {
+                onReadyToStart()
             }
         }
     }
@@ -183,7 +254,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun boostGame(game: GameProfile, regionOverride: String? = null) {
         viewModelScope.launch {
             val targetRegion = regionOverride?.takeIf { it.isNotBlank() } ?: game.recommendedRegion
-            // Keep pinnedServerId null so Psiphon can rotate freely if Riot WAF blocks one exit IP
+            // Keep pinnedServerId null so Imadlibrary can rotate freely if Riot WAF blocks one exit IP
             settingsRepo.applyGameBoostPreset(game, bestServerId = null, bestRegion = targetRegion)
             TunnelStateHolder.addLog(
                 "GAME",
@@ -361,7 +432,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             settingsRepo.applySyriaSmartAuto()
             TunnelStateHolder.addLog(
                 "AUTO",
-                "Smart Auto enabled: Nearest EU + Direct QUIC/OSSH + 2x pool + MTU 1320 + DisableCompression + 1MB Window",
+                "Smart Auto enabled: Nearest EU + Imadlibrary Turbo + 2x pool + MTU 1320 + 2MB Window",
             )
             restartVpnIfActive()
         }
@@ -387,7 +458,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
             val sbm = ctx.getSystemService(android.app.StatusBarManager::class.java)
             if (sbm == null) {
-                onResult("Pull down Quick Settings → Edit (pencil) → add PulseVPN")
+                onResult("Pull down Quick Settings → Edit (pencil) → add NASME")
                 return
             }
             val component = android.content.ComponentName(ctx, com.example.vpn.PulseVpnTileService::class.java)
@@ -401,19 +472,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ) { resultCode ->
                     val msg = when (resultCode) {
                         android.app.StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ->
-                            "PulseVPN added to Quick Settings panel!"
+                            "NASME added to Quick Settings panel!"
                         android.app.StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED ->
-                            "PulseVPN tile is already in your panel"
+                            "NASME tile is already in your panel"
                         else ->
-                            "Pull down Quick Settings → Edit (pencil) → add PulseVPN"
+                            "Pull down Quick Settings → Edit (pencil) → add NASME"
                     }
                     onResult(msg)
                 }
             }.onFailure {
-                onResult("Pull down Quick Settings → Edit (pencil) → add PulseVPN")
+                onResult("Pull down Quick Settings → Edit (pencil) → add NASME")
             }
         } else {
-            onResult("Pull down Quick Settings → Edit (pencil) → add PulseVPN")
+            onResult("Pull down Quick Settings → Edit (pencil) → add NASME")
         }
     }
 

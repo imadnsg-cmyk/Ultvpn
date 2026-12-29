@@ -1,16 +1,9 @@
 # PulseVPN ProGuard / R8 Rules
-# Preserve Psiphon Go JNI bridge, JSch dynamic crypto classes, and app entry points.
+# Preserve Imadlibrary JSch dynamic crypto classes and app entry points.
 
--keep class ca.psiphon.** { *; }
--keep interface ca.psiphon.** { *; }
--keep class go.** { *; }
--keep interface go.** { *; }
--keep class psi.** { *; }
--keep interface psi.** { *; }
-
-# Preserve JSch dynamically loaded ciphers, KEX, signatures, and PsiphonJschHandshake
 -keep class com.jcraft.jsch.** { *; }
 -keep interface com.jcraft.jsch.** { *; }
+-keep class com.imad.library.** { *; }
 -dontwarn com.jcraft.jsch.**
 -dontwarn com.jcraft.jzlib.**
 -dontwarn org.ietf.jgss.**
@@ -34,9 +27,6 @@
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
 -dontwarn javax.annotation.**
--dontwarn ca.psiphon.**
--dontwarn go.**
--dontwarn psi.**
 
 # Keep stack trace line numbers lightly for crash diagnostics
 -keepattributes SourceFile,LineNumberTable
