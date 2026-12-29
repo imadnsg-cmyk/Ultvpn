@@ -46,6 +46,8 @@ class ImadSshTunnelEngine(
     private val context: Context,
     private val protectSocket: (Socket) -> Boolean = { true },
     private val enableHttpProxy: Boolean = true,
+    private val enableBufferbloatGuard: Boolean = true,
+    private val enableHedgedConnect: Boolean = true,
     private val onSocksPortReady: (Int) -> Unit = {},
     private val onHttpPortReady: (Int) -> Unit = {},
     private val onConnectedNode: (ImadServerEntry, Long) -> Unit = { _, _ -> },
@@ -59,11 +61,19 @@ class ImadSshTunnelEngine(
         val node: ImadServerEntry,
         val session: Session,
         val smoothedRttMs: AtomicLong,
+        val baselineRttMs: AtomicLong = AtomicLong(smoothedRttMs.get()),
         val activeSlotChannels: AtomicInteger = AtomicInteger(0),
+        val consecutiveFailures: AtomicInteger = AtomicInteger(0),
+        val lastActivityMs: AtomicLong = AtomicLong(System.currentTimeMillis()),
+        val bloated: AtomicBoolean = AtomicBoolean(false),
+        val bloatUntilMs: AtomicLong = AtomicLong(0L),
+        val lastBloatLogMs: AtomicLong = AtomicLong(0L),
     )
 
     private val running = AtomicBoolean(false)
+    private val failoverRunning = AtomicBoolean(false)
     private val activeChannels = AtomicInteger(0)
+    private val activeHedges = AtomicInteger(0)
     private val firstChannelLogged = AtomicBoolean(false)
     private val pendingSentBytes = AtomicLong(0L)
     private val pendingRecvBytes = AtomicLong(0L)
@@ -196,6 +206,7 @@ class ImadSshTunnelEngine(
                 onSocksPortReady(listeningSocksPort)
 
                 startMetricsFlusher()
+                startPoolWatchdog()
                 if (httpSs != null) {
                     relayExecutor.execute { acceptLoop(httpSs, isHttp = true) }
                 }
@@ -214,36 +225,123 @@ class ImadSshTunnelEngine(
     }
 
     /**
+     * Called when the device switches networks (e.g. Wi-Fi <-> 4G+):
+     * proactively checks active SSH sessions, evicts stale sockets, and refills the pool.
+     */
+    fun notifyNetworkChanged() {
+        if (!running.get()) return
+        scope.launch {
+            if (!running.get()) return@launch
+            onLog("IMAD", "Network change detected — verifying SSH tunnel health...", false)
+            val stale = ArrayList<PoolSlot>()
+            for (slot in activePool) {
+                val alive = runCatching {
+                    if (!slot.session.isConnected) false
+                    else {
+                        slot.session.sendKeepAliveMsg()
+                        true
+                    }
+                }.getOrDefault(false)
+                if (!alive) {
+                    stale.add(slot)
+                } else {
+                    slot.lastActivityMs.set(System.currentTimeMillis())
+                }
+            }
+            if (stale.isNotEmpty()) {
+                evictSlots(stale, reason = "network switch")
+            }
+            if (activePool.size < desiredPoolSize) {
+                triggerPoolFailover()
+            }
+        }
+    }
+
+    /**
      * Rotates degraded pool slots cleanly in background without tearing down local TUN/proxies.
      */
     fun triggerPoolFailover() {
         if (!running.get()) return
+        if (!failoverRunning.compareAndSet(false, true)) return
         scope.launch {
-            onFailoverEvent()
-            val dead = activePool.filter { !it.session.isConnected }
-            if (dead.isNotEmpty()) {
-                activePool.removeAll(dead.toSet())
-                dead.forEach { runCatching { it.session.disconnect() } }
-            }
-            val currentIps = activePool.map { it.node.ip }.toHashSet()
-            val backups = candidatePool.filter { it.ip !in currentIps }
-            for (node in backups) {
-                if (!running.get() || activePool.size >= desiredPoolSize) break
-                try {
-                    val s = openAndHandshake(node)
-                    if (!running.get()) {
-                        s.disconnect()
-                        break
-                    }
-                    val seedRtt = node.latencyMs.takeIf { it > 0 }?.toLong() ?: 50L
-                    activePool.add(PoolSlot(node, s, AtomicLong(seedRtt)))
-                    onActiveTunnelCountChanged(activePool.size)
-                    onLog("IMAD", "Failover added ${node.region} ${node.ip} (pool ${activePool.size}/$desiredPoolSize)", false)
-                } catch (_: Exception) {
+            try {
+                onFailoverEvent()
+                val dead = activePool.filter {
+                    !it.session.isConnected || it.consecutiveFailures.get() >= MAX_SLOT_FAILURES
                 }
+                if (dead.isNotEmpty()) {
+                    evictSlots(dead, reason = "degraded/dead")
+                }
+                val currentIps = activePool.map { it.node.ip }.toHashSet()
+                val backups = candidatePool.filter { it.ip !in currentIps }
+                var tried = 0
+                for (node in backups) {
+                    if (!running.get() || activePool.size >= desiredPoolSize || tried >= MAX_FAILOVER_ATTEMPTS) break
+                    tried++
+                    try {
+                        val s = openAndHandshake(node)
+                        if (!running.get()) {
+                            s.disconnect()
+                            break
+                        }
+                        val seedRtt = node.latencyMs.takeIf { it > 0 }?.toLong() ?: 50L
+                        activePool.add(PoolSlot(node, s, AtomicLong(seedRtt)))
+                        onActiveTunnelCountChanged(activePool.size)
+                        onLog("IMAD", "Failover added ${node.region} ${node.ip} (pool ${activePool.size}/$desiredPoolSize)", false)
+                    } catch (_: Exception) {
+                    }
+                }
+                if (activePool.isEmpty() && running.getAndSet(false)) {
+                    onDisconnected("All Imadlibrary pool tunnels dropped")
+                }
+            } finally {
+                failoverRunning.set(false)
             }
-            if (activePool.isEmpty() && running.getAndSet(false)) {
-                onDisconnected("All Imadlibrary pool tunnels dropped")
+        }
+    }
+
+    private fun evictSlots(slots: List<PoolSlot>, reason: String) {
+        if (slots.isEmpty()) return
+        val removedAny = activePool.removeAll(slots.toSet())
+        if (removedAny) {
+            onActiveTunnelCountChanged(activePool.size)
+            slots.forEach { slot ->
+                onLog("IMAD", "Evicted ${slot.node.region} ${slot.node.ip} ($reason)", false)
+                runCatching { slot.session.disconnect() }
+            }
+        }
+    }
+
+    private fun startPoolWatchdog() {
+        scope.launch {
+            while (isActive && running.get()) {
+                delay(WATCHDOG_INTERVAL_MS)
+                if (!running.get()) break
+                val now = System.currentTimeMillis()
+                val bad = ArrayList<PoolSlot>()
+                for (slot in activePool) {
+                    if (!slot.session.isConnected || slot.consecutiveFailures.get() >= MAX_SLOT_FAILURES) {
+                        bad.add(slot)
+                        continue
+                    }
+                    if (now - slot.lastActivityMs.get() >= IDLE_KEEPALIVE_MS) {
+                        val ok = runCatching {
+                            slot.session.sendKeepAliveMsg()
+                            true
+                        }.getOrDefault(false)
+                        if (ok) {
+                            slot.lastActivityMs.set(now)
+                        } else {
+                            bad.add(slot)
+                        }
+                    }
+                }
+                if (bad.isNotEmpty()) {
+                    evictSlots(bad, reason = "keepalive timeout")
+                }
+                if (activePool.size < desiredPoolSize) {
+                    triggerPoolFailover()
+                }
             }
         }
     }
@@ -372,6 +470,12 @@ class ImadSshTunnelEngine(
             s.disconnect()
             throw IllegalStateException("Session closed after handshake")
         }
+        // Enable SSH keep-alive so mobile CGNAT/firewalls don't drop idle tunnels
+        // and dead half-open sockets get detected automatically.
+        runCatching {
+            s.setServerAliveCountMax(SERVER_ALIVE_COUNT_MAX)
+            s.setServerAliveInterval(SERVER_ALIVE_INTERVAL_MS)
+        }
         return s
     }
 
@@ -424,7 +528,7 @@ class ImadSshTunnelEngine(
                 }
             }
 
-            relayBidirectional(cin, cout, sshIn, sshOut, ch)
+            relayBidirectional(cin, cout, sshIn, sshOut, ch, oc.slot)
         } catch (_: Exception) {
         } finally {
             closeChannelAndSocket(opened, client)
@@ -492,7 +596,7 @@ class ImadSshTunnelEngine(
             cout.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
             cout.flush()
 
-            relayBidirectional(cin, cout, sshIn, sshOut, ch)
+            relayBidirectional(cin, cout, sshIn, sshOut, ch, oc.slot)
         } catch (_: Exception) {
         } finally {
             closeChannelAndSocket(opened, client)
@@ -505,49 +609,193 @@ class ImadSshTunnelEngine(
     )
 
     private fun openDirectChannel(dstHost: String, dstPort: Int, viaLabel: String): OpenedChannel? {
-        val alive = activePool.filter { it.session.isConnected }
+        val alive = activePool.filter {
+            it.session.isConnected && it.consecutiveFailures.get() < MAX_SLOT_FAILURES
+        }
         if (alive.isEmpty()) {
-            if (running.getAndSet(false)) {
-                onDisconnected("Imadlibrary SSH session disconnected")
+            // Attempt background failover instead of tearing down the entire VPN immediately.
+            triggerPoolFailover()
+            return null
+        }
+
+        val now = System.currentTimeMillis()
+        // Route new flows to the lowest-latency + least-loaded + non-bloated slot (R-TCP-inspired steering).
+        val ranked = alive.sortedBy { slot ->
+            val bloatPenalty = if (enableBufferbloatGuard && slot.isCurrentlyBloated(now)) BLOAT_PENALTY_MS else 0L
+            slot.smoothedRttMs.get() + (slot.activeSlotChannels.get() * CONCURRENCY_PENALTY_MS) +
+                (slot.consecutiveFailures.get() * FAILURE_PENALTY_MS) + bloatPenalty
+        }
+
+        // OpenFlux/DarkTunnel-inspired Hedged Dual-Path Connect:
+        // If primary slot stalls > 150ms, race the runner-up slot in parallel and close the loser.
+        if (enableHedgedConnect && ranked.size >= 2 && activeHedges.get() < MAX_CONCURRENT_HEDGES) {
+            val hedged = tryOpenHedged(ranked[0], ranked[1], dstHost, dstPort, viaLabel)
+            if (hedged != null) return hedged
+            // Fall through to any 3rd ranked slot if both top slots failed.
+            if (ranked.size >= 3) {
+                return tryOpenOnSlot(ranked[2], dstHost, dstPort, viaLabel)
             }
             return null
         }
 
-        // Route new flows to the lowest-latency + least-loaded slot (prevents blind round-robin
-        // onto a slower secondary tunnel while still spilling heavy concurrency across the pool).
-        val ranked = alive.sortedBy { slot ->
-            slot.smoothedRttMs.get() + (slot.activeSlotChannels.get() * CONCURRENCY_PENALTY_MS)
-        }
         val attempts = minOf(ranked.size, 3)
         for (idx in 0 until attempts) {
-            val slot = ranked[idx]
-            try {
-                val t0 = System.nanoTime()
-                val ch = slot.session.openChannel("direct-tcpip") as ChannelDirectTCPIP
-                ImadJschHandshake.tuneChannelWindow(ch)
-                ch.setHost(dstHost)
-                ch.setPort(dstPort)
-                ch.connect(CHANNEL_CONNECT_TIMEOUT_MS)
-                val openMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
-                slot.smoothedRttMs.updateAndGet { prev ->
-                    val clampedSample = openMs.coerceAtMost(500L)
-                    ((prev * 3L) + clampedSample) / 4L
-                }
-                slot.activeSlotChannels.incrementAndGet()
-                if (firstChannelLogged.compareAndSet(false, true)) {
-                    onLog("IMAD", "First channel open ($viaLabel -> $dstHost:$dstPort via ${slot.node.ip}) in ${openMs}ms", false)
-                }
-                return OpenedChannel(slot, ch)
-            } catch (_: Exception) {
-                slot.smoothedRttMs.updateAndGet { (it + 120L).coerceAtMost(2000L) }
-                if (!slot.session.isConnected) {
-                    activePool.remove(slot)
-                    onActiveTunnelCountChanged(activePool.size)
-                    triggerPoolFailover()
-                }
-            }
+            val opened = tryOpenOnSlot(ranked[idx], dstHost, dstPort, viaLabel)
+            if (opened != null) return opened
         }
         return null
+    }
+
+    private fun tryOpenHedged(
+        primary: PoolSlot,
+        backup: PoolSlot,
+        dstHost: String,
+        dstPort: Int,
+        viaLabel: String,
+    ): OpenedChannel? {
+        val winner = java.util.concurrent.atomic.AtomicReference<OpenedChannel?>(null)
+        val firstDone = java.util.concurrent.CountDownLatch(1)
+        val primaryDone = java.util.concurrent.CountDownLatch(1)
+        val hedgeStarted = AtomicBoolean(false)
+        val hedgeDone = java.util.concurrent.CountDownLatch(1)
+
+        fun runAttempt(slot: PoolSlot, doneLatch: java.util.concurrent.CountDownLatch, isHedge: Boolean) {
+            try {
+                if (winner.get() != null || !running.get()) return
+                val opened = tryOpenOnSlot(slot, dstHost, dstPort, if (isHedge) "$viaLabel-HEDGE" else viaLabel)
+                if (opened != null) {
+                    if (winner.compareAndSet(null, opened)) {
+                        firstDone.countDown()
+                    } else {
+                        // Lost the race — close extra channel immediately to prevent leaks.
+                        opened.slot.activeSlotChannels.updateAndGet { (it - 1).coerceAtLeast(0) }
+                        runCatching { opened.channel.disconnect() }
+                    }
+                }
+            } finally {
+                doneLatch.countDown()
+            }
+        }
+
+        relayExecutor.execute { runAttempt(primary, primaryDone, isHedge = false) }
+        val fastWin = primaryDone.await(HEDGE_DELAY_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+        if (fastWin) {
+            winner.get()?.let { return it }
+            // Primary failed fast — immediately try backup without waiting.
+            runAttempt(backup, hedgeDone, isHedge = false)
+            return winner.get()
+        }
+
+        // Primary stalled past HEDGE_DELAY_MS — start hedged race on backup slot.
+        if (winner.get() == null && running.get()) {
+            if (activeHedges.incrementAndGet() <= MAX_CONCURRENT_HEDGES) {
+                hedgeStarted.set(true)
+                relayExecutor.execute {
+                    try {
+                        runAttempt(backup, hedgeDone, isHedge = true)
+                    } finally {
+                        activeHedges.decrementAndGet()
+                    }
+                }
+            } else {
+                activeHedges.decrementAndGet()
+            }
+        }
+
+        val deadlineMs = System.currentTimeMillis() + CHANNEL_CONNECT_TIMEOUT_MS + 250L
+        while (winner.get() == null && running.get()) {
+            val remaining = deadlineMs - System.currentTimeMillis()
+            if (remaining <= 0L) break
+            if (primaryDone.count == 0L && (!hedgeStarted.get() || hedgeDone.count == 0L)) break
+            firstDone.await(minOf(remaining, 100L), java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
+        return winner.get()
+    }
+
+    private fun tryOpenOnSlot(slot: PoolSlot, dstHost: String, dstPort: Int, viaLabel: String): OpenedChannel? {
+        try {
+            val t0 = System.nanoTime()
+            val ch = slot.session.openChannel("direct-tcpip") as ChannelDirectTCPIP
+            ImadJschHandshake.tuneChannelWindow(ch)
+            ch.setHost(dstHost)
+            ch.setPort(dstPort)
+            ch.connect(CHANNEL_CONNECT_TIMEOUT_MS)
+            val openMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+            val now = System.currentTimeMillis()
+            slot.consecutiveFailures.set(0)
+            slot.lastActivityMs.set(now)
+            updateSlotLatencyAndBloat(slot, openMs, now)
+            slot.activeSlotChannels.incrementAndGet()
+            if (firstChannelLogged.compareAndSet(false, true)) {
+                onLog("IMAD", "First channel open ($viaLabel -> $dstHost:$dstPort via ${slot.node.ip}) in ${openMs}ms", false)
+            }
+            return OpenedChannel(slot, ch)
+        } catch (_: Exception) {
+            val fails = slot.consecutiveFailures.incrementAndGet()
+            slot.smoothedRttMs.updateAndGet { (it + 120L).coerceAtMost(2000L) }
+            val shouldEvict = if (!slot.session.isConnected) {
+                true
+            } else if (fails >= MAX_SLOT_FAILURES_EVICT) {
+                val aliveCheck = runCatching {
+                    slot.session.sendKeepAliveMsg()
+                    true
+                }.getOrDefault(false)
+                if (aliveCheck) {
+                    slot.consecutiveFailures.set(0)
+                    slot.lastActivityMs.set(System.currentTimeMillis())
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
+            if (shouldEvict) {
+                evictSlots(listOf(slot), reason = if (!slot.session.isConnected) "disconnected" else "zombie/failures=$fails")
+                triggerPoolFailover()
+            }
+            return null
+        }
+    }
+
+    private fun updateSlotLatencyAndBloat(slot: PoolSlot, openMs: Long, now: Long) {
+        val clampedSample = openMs.coerceAtMost(800L)
+        slot.smoothedRttMs.updateAndGet { prev ->
+            ((prev * 3L) + clampedSample) / 4L
+        }
+        val base = slot.baselineRttMs.updateAndGet { prev ->
+            when {
+                prev <= 0L || clampedSample < prev -> clampedSample
+                !slot.isCurrentlyBloated(now) -> ((prev * 15L) + clampedSample) / 16L
+                else -> prev
+            }
+        }
+        if (enableBufferbloatGuard) {
+            val bloatThreshold = maxOf((base * 22L) / 10L, base + BLOAT_DELTA_MS)
+            if (clampedSample > bloatThreshold) {
+                slot.bloated.set(true)
+                slot.bloatUntilMs.set(now + BLOAT_COOLDOWN_MS)
+                val lastLog = slot.lastBloatLogMs.get()
+                if (now - lastLog >= BLOAT_LOG_COOLDOWN_MS && slot.lastBloatLogMs.compareAndSet(lastLog, now)) {
+                    onLog(
+                        "RTCP",
+                        "Bloat guard pacing ${slot.node.ip} (rtt=${openMs}ms vs base=${base}ms)",
+                        false,
+                    )
+                }
+            } else if (now >= slot.bloatUntilMs.get()) {
+                slot.bloated.set(false)
+            }
+        }
+    }
+
+    private fun PoolSlot.isCurrentlyBloated(now: Long): Boolean {
+        if (!bloated.get()) return false
+        if (now >= bloatUntilMs.get()) {
+            bloated.set(false)
+            return false
+        }
+        return true
     }
 
     private fun relayBidirectional(
@@ -556,6 +804,7 @@ class ImadSshTunnelEngine(
         sshIn: InputStream,
         sshOut: OutputStream,
         ch: ChannelDirectTCPIP,
+        slot: PoolSlot,
     ) {
         activeChannels.incrementAndGet()
         val upFuture = relayExecutor.submit {
@@ -564,8 +813,19 @@ class ImadSshTunnelEngine(
                 while (running.get() && !ch.isClosed) {
                     val n = cin.read(buf)
                     if (n <= 0) break
-                    sshOut.write(buf, 0, n)
-                    sshOut.flush()
+                    if (enableBufferbloatGuard && slot.isCurrentlyBloated(System.currentTimeMillis()) && n > BLOAT_PACED_CHUNK_BYTES) {
+                        var offset = 0
+                        while (offset < n && running.get() && !ch.isClosed) {
+                            val chunk = minOf(BLOAT_PACED_CHUNK_BYTES, n - offset)
+                            sshOut.write(buf, offset, chunk)
+                            sshOut.flush()
+                            offset += chunk
+                            if (offset < n) Thread.sleep(BLOAT_PACE_DELAY_MS)
+                        }
+                    } else {
+                        sshOut.write(buf, 0, n)
+                        sshOut.flush()
+                    }
                     pendingSentBytes.addAndGet(n.toLong())
                 }
             } catch (_: Exception) {
@@ -651,6 +911,22 @@ class ImadSshTunnelEngine(
     companion object {
         private const val CONNECT_TIMEOUT_MS = 5500
         private const val CHANNEL_CONNECT_TIMEOUT_MS = 4500
+        private const val SERVER_ALIVE_INTERVAL_MS = 15_000
+        private const val SERVER_ALIVE_COUNT_MAX = 3
+        private const val WATCHDOG_INTERVAL_MS = 15_000L
+        private const val IDLE_KEEPALIVE_MS = 25_000L
+        private const val MAX_SLOT_FAILURES_EVICT = 2
+        private const val MAX_SLOT_FAILURES = 3
+        private const val MAX_FAILOVER_ATTEMPTS = 12
+        private const val FAILURE_PENALTY_MS = 150L
+        private const val BLOAT_PENALTY_MS = 220L
+        private const val BLOAT_DELTA_MS = 120L
+        private const val BLOAT_COOLDOWN_MS = 4_000L
+        private const val BLOAT_LOG_COOLDOWN_MS = 10_000L
+        private const val BLOAT_PACED_CHUNK_BYTES = 8 * 1024
+        private const val BLOAT_PACE_DELAY_MS = 2L
+        private const val HEDGE_DELAY_MS = 150L
+        private const val MAX_CONCURRENT_HEDGES = 6
         private const val RELAY_CHUNK_BYTES = 32 * 1024 // Exact match to SSH max packet size (32768)
         private const val SSH_RECV_BUF_BYTES = 2 * 1024 * 1024 // Keep full 2MB DL window
         private const val SSH_SEND_BUF_BYTES = 256 * 1024 // Anti-bufferbloat cap to avoid 100ms UL spikes

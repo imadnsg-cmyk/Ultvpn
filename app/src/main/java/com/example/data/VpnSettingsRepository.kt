@@ -36,6 +36,9 @@ class VpnSettingsRepository(private val context: Context) {
         val ONLY_CLEAN_ENTRIES = booleanPreferencesKey("only_clean_entries")
         val HTTP_PROXY_ASSIST = booleanPreferencesKey("http_proxy_assist")
         val AUTO_RECONNECT = booleanPreferencesKey("auto_reconnect")
+        val BUFFERBLOAT_GUARD_ENABLED = booleanPreferencesKey("bufferbloat_guard_enabled")
+        val HEDGED_CONNECT_ENABLED = booleanPreferencesKey("hedged_connect_enabled")
+        val ROOT_OPTIMIZATION_ENABLED = booleanPreferencesKey("root_optimization_enabled")
         val FULL_PROTECTION_ENABLED = booleanPreferencesKey("full_protection_enabled")
         val STEALTH_AD_BLOCKER_ENABLED = booleanPreferencesKey("stealth_ad_blocker_enabled")
         val SIM_SHIELD_ENABLED = booleanPreferencesKey("sim_shield_enabled")
@@ -88,6 +91,9 @@ class VpnSettingsRepository(private val context: Context) {
             onlyCleanEntries = prefs[Keys.ONLY_CLEAN_ENTRIES] ?: true,
             httpProxyAssist = prefs[Keys.HTTP_PROXY_ASSIST] ?: true,
             autoReconnect = prefs[Keys.AUTO_RECONNECT] ?: true,
+            bufferbloatGuardEnabled = prefs[Keys.BUFFERBLOAT_GUARD_ENABLED] ?: true,
+            hedgedConnectEnabled = prefs[Keys.HEDGED_CONNECT_ENABLED] ?: true,
+            rootOptimizationEnabled = prefs[Keys.ROOT_OPTIMIZATION_ENABLED] ?: false,
             fullProtectionEnabled = prefs[Keys.FULL_PROTECTION_ENABLED] ?: false,
             stealthAdBlockerEnabled = prefs[Keys.STEALTH_AD_BLOCKER_ENABLED] ?: false,
             simShieldEnabled = prefs[Keys.SIM_SHIELD_ENABLED] ?: false,
@@ -252,6 +258,18 @@ class VpnSettingsRepository(private val context: Context) {
         context.vpnPrefsDataStore.edit { it[Keys.AUTO_RECONNECT] = enabled }
     }
 
+    suspend fun setBufferbloatGuardEnabled(enabled: Boolean) {
+        context.vpnPrefsDataStore.edit { it[Keys.BUFFERBLOAT_GUARD_ENABLED] = enabled }
+    }
+
+    suspend fun setHedgedConnectEnabled(enabled: Boolean) {
+        context.vpnPrefsDataStore.edit { it[Keys.HEDGED_CONNECT_ENABLED] = enabled }
+    }
+
+    suspend fun setRootOptimizationEnabled(enabled: Boolean) {
+        context.vpnPrefsDataStore.edit { it[Keys.ROOT_OPTIMIZATION_ENABLED] = enabled }
+    }
+
     suspend fun setFullProtectionEnabled(enabled: Boolean) {
         context.vpnPrefsDataStore.edit { it[Keys.FULL_PROTECTION_ENABLED] = enabled }
     }
@@ -296,6 +314,8 @@ class VpnSettingsRepository(private val context: Context) {
             prefs[Keys.ONLY_CLEAN_ENTRIES] = true
             prefs[Keys.HTTP_PROXY_ASSIST] = true
             prefs[Keys.AUTO_RECONNECT] = true
+            prefs[Keys.BUFFERBLOAT_GUARD_ENABLED] = true
+            prefs[Keys.HEDGED_CONNECT_ENABLED] = true
             prefs[Keys.FULL_PROTECTION_ENABLED] = false
             prefs[Keys.STEALTH_AD_BLOCKER_ENABLED] = false
             prefs[Keys.SIM_SHIELD_ENABLED] = false

@@ -7,6 +7,10 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.ProxyInfo
 import android.net.VpnService
 import android.os.Build
@@ -43,6 +47,8 @@ class PulseVpnService : VpnService() {
     private var tunInterface: ParcelFileDescriptor? = null
     private var bridge: TunToSocksBridge? = null
     private var bandwidthSamplerJob: Job? = null
+    private var autoReconnectJob: Job? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     @Volatile
     private var activeSettings: VpnSettings = VpnSettings()
@@ -60,6 +66,21 @@ class PulseVpnService : VpnService() {
     private var lastAutoReconnectMs: Long = 0L
 
     @Volatile
+    private var lastNetworkChangeMs: Long = 0L
+
+    @Volatile
+    private var lastNetworkHandle: Long = -1L
+
+    @Volatile
+    private var lastConnectedAtMs: Long = 0L
+
+    @Volatile
+    private var reconnectAttempt: Int = 0
+
+    @Volatile
+    private var userRequestedStop: Boolean = false
+
+    @Volatile
     private var lastLoggedTunnelCount: Int = -1
 
     companion object {
@@ -72,6 +93,9 @@ class PulseVpnService : VpnService() {
 
         // Imadlibrary sets SO_RCVBUF/SSH channel window to 64 * 32KB (2MB) per channel.
         const val SSH_CHANNEL_WINDOW_PACKETS = 64
+        private const val MAX_AUTO_RECONNECT_ATTEMPTS = 10
+        private const val HEALTHY_SESSION_RESET_MS = 30_000L
+        private const val NETWORK_CHANGE_DEBOUNCE_MS = 2_000L
 
         fun startConnect(context: Context) {
             val intent = Intent(context, PulseVpnService::class.java).apply {
@@ -118,15 +142,20 @@ class PulseVpnService : VpnService() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        registerNetworkCallback()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_DISCONNECT -> {
+                userRequestedStop = true
+                autoReconnectJob?.cancel()
+                autoReconnectJob = null
                 stopTunnelAndSelf()
                 return START_NOT_STICKY
             }
             ACTION_RECONNECT -> {
+                userRequestedStop = false
                 serviceScope.launch {
                     lifecycleMutex.withLock {
                         if (isRunning.get()) {
@@ -139,6 +168,10 @@ class PulseVpnService : VpnService() {
                 return START_STICKY
             }
             ACTION_RESTART -> {
+                userRequestedStop = false
+                reconnectAttempt = 0
+                autoReconnectJob?.cancel()
+                autoReconnectJob = null
                 startForegroundSafe(getString(R.string.vpn_status_reconnecting), "Applying updated VPN settings...")
                 serviceScope.launch {
                     lifecycleMutex.withLock {
@@ -154,6 +187,10 @@ class PulseVpnService : VpnService() {
                 return START_STICKY
             }
             ACTION_CONNECT, null -> {
+                userRequestedStop = false
+                reconnectAttempt = 0
+                autoReconnectJob?.cancel()
+                autoReconnectJob = null
                 startForegroundSafe(getString(R.string.vpn_status_connecting), "Racing fastest Imadlibrary nodes...")
                 serviceScope.launch {
                     lifecycleMutex.withLock {
@@ -169,18 +206,59 @@ class PulseVpnService : VpnService() {
     }
 
     override fun onRevoke() {
+        userRequestedStop = true
+        autoReconnectJob?.cancel()
+        autoReconnectJob = null
         TunnelStateHolder.addLog("VPN", "VPN permission revoked by system", isError = true)
         stopTunnelAndSelf()
         super.onRevoke()
     }
 
     override fun onDestroy() {
+        userRequestedStop = true
         isRunning.set(false)
+        autoReconnectJob?.cancel()
+        autoReconnectJob = null
         bandwidthSamplerJob?.cancel()
         bandwidthSamplerJob = null
+        unregisterNetworkCallback()
         cleanupResources()
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    private fun registerNetworkCallback() {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val req = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val handle = network.networkHandle
+                val prev = lastNetworkHandle
+                lastNetworkHandle = handle
+                if (prev == -1L || prev == handle) return
+                if (!isRunning.get() || userRequestedStop) return
+                val now = System.currentTimeMillis()
+                if (now - lastNetworkChangeMs < NETWORK_CHANGE_DEBOUNCE_MS) return
+                lastNetworkChangeMs = now
+                TunnelStateHolder.addLog("NET", "Network switched — refreshing tunnel pool...")
+                imadEngine?.notifyNetworkChanged()
+            }
+        }
+        runCatching {
+            cm.registerNetworkCallback(req, cb)
+            networkCallback = cb
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        runCatching {
+            getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
+        }
     }
 
     private suspend fun startTunnelLocked() {
@@ -251,15 +329,27 @@ class PulseVpnService : VpnService() {
 
             TunnelStateHolder.addLog(
                 "IMAD",
-                "Starting Imadlibrary engine (mode=${settings.protocolMode.badge}, pool=${effectivePoolSize}x, httpFastPath=$wantsFastHttp, MTU=${settings.mtu}, 2MB win) over ${candidates.size} node(s)",
+                "Starting Imadlibrary engine (mode=${settings.protocolMode.badge}, pool=${effectivePoolSize}x, httpFastPath=$wantsFastHttp, rtcpGuard=${settings.bufferbloatGuardEnabled}, hedged=${settings.hedgedConnectEnabled}, MTU=${settings.mtu}, 2MB win) over ${candidates.size} node(s)",
             )
 
+            if (settings.rootOptimizationEnabled) {
+                serviceScope.launch {
+                    val rootRes = RootTunnelTools.applyKernelTcpOptimizations()
+                    TunnelStateHolder.addLog("ROOT", rootRes.summary, isError = false)
+                }
+            }
+
+            var thisEngine: NativeSshEngine? = null
             val engine = NativeSshEngine(
                 context = applicationContext,
                 protectSocket = { sock -> protect(sock) },
                 enableHttpProxy = wantsFastHttp,
+                enableBufferbloatGuard = settings.bufferbloatGuardEnabled,
+                enableHedgedConnect = settings.hedgedConnectEnabled,
                 onSocksPortReady = { port ->
+                    if (!isRunning.get() || imadEngine !== thisEngine) return@NativeSshEngine
                     socksPort = port
+                    lastConnectedAtMs = System.currentTimeMillis()
                     TunnelStateHolder.updateProxyPorts(socksPort = port)
                     TunnelStateHolder.setStatus(TunnelStatus.CONNECTED)
                     serviceScope.launch { establishVpnInterfaceIfReady() }
@@ -271,6 +361,7 @@ class PulseVpnService : VpnService() {
                     )
                 },
                 onHttpPortReady = { port ->
+                    if (!isRunning.get() || imadEngine !== thisEngine) return@NativeSshEngine
                     httpPort = port
                     if (wantsFastHttp) {
                         TunnelStateHolder.updateProxyPorts(httpPort = port)
@@ -316,28 +407,64 @@ class PulseVpnService : VpnService() {
                     TunnelStateHolder.addLog(tag, msg, isErr)
                 },
                 onDisconnected = { reason ->
+                    if (imadEngine !== thisEngine) return@NativeSshEngine
                     TunnelStateHolder.addLog("IMAD", "Disconnected: $reason", isError = true)
-                    serviceScope.launch {
-                        lifecycleMutex.withLock {
-                            if (isRunning.get()) {
-                                stopTunnelInternal(updateStatusToDisconnected = false)
-                                TunnelStateHolder.setStatus(TunnelStatus.ERROR, reason)
-                                stopForeground(STOP_FOREGROUND_REMOVE)
-                                stopSelf()
-                            }
-                        }
-                    }
+                    handleEngineDropOrError(reason)
                 },
             )
+            thisEngine = engine
             imadEngine = engine
             engine.start(candidates, settings, poolSizeOverride = effectivePoolSize)
         } catch (e: Exception) {
             val msg = e.message ?: "Failed to start Imadlibrary engine"
             TunnelStateHolder.addLog("ERROR", msg, isError = true)
-            stopTunnelInternal(updateStatusToDisconnected = false)
-            TunnelStateHolder.setStatus(TunnelStatus.ERROR, msg)
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            handleEngineDropOrError(msg)
+        }
+    }
+
+    private fun handleEngineDropOrError(reason: String) {
+        if (userRequestedStop) return
+        val canRetry = activeSettings.autoReconnect
+        if (lastConnectedAtMs > 0L && System.currentTimeMillis() - lastConnectedAtMs >= HEALTHY_SESSION_RESET_MS) {
+            reconnectAttempt = 0
+        }
+        val nextAttempt = reconnectAttempt + 1
+        if (canRetry && nextAttempt <= MAX_AUTO_RECONNECT_ATTEMPTS) {
+            reconnectAttempt = nextAttempt
+            val backoffMs = minOf(15_000L, 1_500L * (1L shl (nextAttempt - 1).coerceAtMost(3)))
+            autoReconnectJob?.cancel()
+            autoReconnectJob = serviceScope.launch {
+                lifecycleMutex.withLock {
+                    if (userRequestedStop) return@withLock
+                    stopTunnelInternal(updateStatusToDisconnected = false)
+                    TunnelStateHolder.setStatus(TunnelStatus.RECONNECTING)
+                    updateNotification(
+                        title = "NASME • Reconnecting",
+                        text = "Restoring tunnel (attempt $nextAttempt/$MAX_AUTO_RECONNECT_ATTEMPTS)...",
+                    )
+                    TunnelStateHolder.addLog(
+                        "AUTO",
+                        "Auto-reconnecting in ${backoffMs / 1000.0}s (attempt $nextAttempt/$MAX_AUTO_RECONNECT_ATTEMPTS)...",
+                    )
+                }
+                delay(backoffMs)
+                lifecycleMutex.withLock {
+                    if (!userRequestedStop && !isRunning.get()) {
+                        startTunnelLocked()
+                    }
+                }
+            }
+            return
+        }
+        serviceScope.launch {
+            lifecycleMutex.withLock {
+                if (isRunning.get() || !userRequestedStop) {
+                    stopTunnelInternal(updateStatusToDisconnected = false)
+                    TunnelStateHolder.setStatus(TunnelStatus.ERROR, reason)
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+            }
         }
     }
 
@@ -436,6 +563,7 @@ class PulseVpnService : VpnService() {
                     dnsFallbackIp = activeSettings.dnsProvider.primaryIp,
                     mtu = effectiveMtu,
                     enableDnsCache = activeSettings.enableDnsCache,
+                    enableHedgedDns = activeSettings.hedgedConnectEnabled,
                     gameUdpDirectRelay = effectiveGameUdp,
                     stealthAdBlockerEnabled = activeSettings.stealthAdBlockerEnabled,
                     simShieldEnabled = activeSettings.simShieldEnabled,

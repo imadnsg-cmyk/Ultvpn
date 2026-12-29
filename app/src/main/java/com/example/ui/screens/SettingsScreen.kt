@@ -90,6 +90,10 @@ fun SettingsScreen(
     onToggleCleanOnly: (Boolean) -> Unit,
     onToggleHttpAssist: (Boolean) -> Unit,
     onToggleAutoReconnect: (Boolean) -> Unit,
+    onToggleBufferbloatGuard: (Boolean) -> Unit = {},
+    onToggleHedgedConnect: (Boolean) -> Unit = {},
+    onToggleRootOptimization: (Boolean, (String) -> Unit) -> Unit = { _, _ -> },
+    onCheckRoot: ((String) -> Unit) -> Unit = {},
     onToggleFullProtection: (Boolean) -> Unit = {},
     onToggleStealthAdBlocker: (Boolean) -> Unit = {},
     onToggleSimShield: (Boolean) -> Unit = {},
@@ -760,6 +764,118 @@ fun SettingsScreen(
                         onCheckedChange = onToggleAutoReconnect,
                         testTag = "toggle_auto_reconnect",
                     )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    SettingToggleRow(
+                        title = "R-TCP Bloat Guard",
+                        subtitle = "Detects carrier RTT spikes during uploads and paces bulk bursts to keep ping flat",
+                        checked = s.bufferbloatGuardEnabled,
+                        onCheckedChange = onToggleBufferbloatGuard,
+                        testTag = "toggle_bufferbloat_guard",
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    SettingToggleRow(
+                        title = "Hedged Connect & DNS Race",
+                        subtitle = "Races slow opens & DNS (>150ms) across 2 tunnels to cut 4G+ timeouts",
+                        checked = s.hedgedConnectEnabled,
+                        onCheckedChange = onToggleHedgedConnect,
+                        testTag = "toggle_hedged_connect",
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // Optional Root Kernel TCP Mode Card (honest real su detection)
+            SectionHeader(icon = Icons.Rounded.Terminal, title = "Root Kernel TCP Mode (Optional)")
+            Spacer(modifier = Modifier.height(8.dp))
+            val rootCheck = state.rootCheck
+            val rootBadgeColor = when {
+                rootCheck.rootVerified -> SignalEmerald
+                rootCheck.suBinaryFound -> SignalAmber
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
+            }
+            val rootBadgeText = when {
+                rootCheck.rootVerified -> "Root Active"
+                rootCheck.suBinaryFound -> "su Found"
+                s.rootOptimizationEnabled -> "Waiting for Root"
+                else -> "Not Rooted"
+            }
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                border = BorderStroke(1.dp, if (rootCheck.rootVerified) SignalEmerald.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outlineVariant),
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Kernel BBR & Low-Latency Sysctl",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f).padding(end = 8.dp),
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = rootBadgeColor.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, rootBadgeColor.copy(alpha = 0.4f)),
+                        ) {
+                            Text(
+                                text = rootBadgeText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = rootBadgeColor,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = rootCheck.detail,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    SettingToggleRow(
+                        title = "Enable Root TCP Tuning",
+                        subtitle = "Applies BBR + fq + tcp_notsent_lowat=16384 + FastOpen when rooted. Safe no-op without root.",
+                        checked = s.rootOptimizationEnabled,
+                        onCheckedChange = { enabled ->
+                            onToggleRootOptimization(enabled) { msg ->
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        testTag = "toggle_root_mode",
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Button(
+                        onClick = {
+                            onCheckRoot { msg ->
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        enabled = !state.isCheckingRoot,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            contentColor = PulseCyan,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("check_root_button"),
+                    ) {
+                        Text(
+                            text = if (state.isCheckingRoot) "Checking Root..." else "Check Root & Kernel TCP",
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    }
                 }
             }
 

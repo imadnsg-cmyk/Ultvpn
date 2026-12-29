@@ -23,7 +23,9 @@ import com.example.data.TunnelMetrics
 import com.example.data.TunnelStatus
 import com.example.data.VpnSettings
 import com.example.vpn.PulseVpnService
+import com.example.vpn.RootTunnelTools
 import com.example.vpn.TunnelStateHolder
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -32,6 +34,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 enum class ServerFilter(val label: String) {
@@ -56,6 +59,12 @@ data class DashboardUiState(
     val searchQuery: String = "",
     val activeFilter: ServerFilter = ServerFilter.ONLINE,
     val regionFilter: String = "",
+    val rootCheck: RootTunnelTools.RootCheckResult = RootTunnelTools.RootCheckResult(
+        suBinaryFound = false,
+        rootVerified = false,
+        detail = "Not checked yet",
+    ),
+    val isCheckingRoot: Boolean = false,
 ) {
     val totalServers: Int get() = servers.size
     val onlineServers: Int get() = servers.count { it.online }
@@ -76,6 +85,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val regionFilter = MutableStateFlow("")
     private val gamesList = MutableStateFlow<List<GameProfile>>(emptyList())
     private val isRunningAir = MutableStateFlow(false)
+    private val rootCheckState = MutableStateFlow(
+        RootTunnelTools.RootCheckResult(
+            suBinaryFound = false,
+            rootVerified = false,
+            detail = "Not checked yet",
+        ),
+    )
+    private val isCheckingRoot = MutableStateFlow(false)
 
     val uiState: StateFlow<DashboardUiState> = combine(
         combine(
@@ -99,8 +116,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             gamesList,
             TunnelStateHolder.airResults,
             isRunningAir,
-        ) { games, air, runningAir ->
-            Triple(games, air, runningAir)
+            rootCheckState,
+            isCheckingRoot,
+        ) { games, air, runningAir, rootCheck, checkingRoot ->
+            Quint(games, air, runningAir, rootCheck, checkingRoot)
         },
     ) { q1, q2, g ->
         DashboardUiState(
@@ -114,9 +133,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             searchQuery = q2.c,
             activeFilter = q2.d,
             regionFilter = q2.e,
-            games = g.first,
-            airResults = g.second,
-            isRunningAir = g.third,
+            games = g.a,
+            airResults = g.b,
+            isRunningAir = g.c,
+            rootCheck = g.d,
+            isCheckingRoot = g.e,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -129,6 +150,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             settingsRepo.ensureBestDefaultsOnce()
             serverRepo.ensureLoaded()
             gamesList.value = GameCatalog.detectInstalled(getApplication())
+            rootCheckState.value = withContext(Dispatchers.IO) {
+                RootTunnelTools.checkRoot(verifyWithSu = false)
+            }
         }
     }
 
@@ -391,6 +415,76 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             settingsRepo.setAutoReconnect(enabled)
             restartVpnIfActive()
+        }
+    }
+
+    fun setBufferbloatGuardEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepo.setBufferbloatGuardEnabled(enabled)
+            TunnelStateHolder.addLog(
+                "RTCP",
+                if (enabled) "R-TCP Bloat Guard ON (dynamic upload pacing on RTT spikes)" else "R-TCP Bloat Guard OFF",
+            )
+            restartVpnIfActive()
+        }
+    }
+
+    fun setHedgedConnectEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepo.setHedgedConnectEnabled(enabled)
+            TunnelStateHolder.addLog(
+                "HEDGE",
+                if (enabled) "Hedged Dual-Path Connect & DNS Race ON (>150ms)" else "Hedged Connect & DNS Race OFF",
+            )
+            restartVpnIfActive()
+        }
+    }
+
+    fun setRootOptimizationEnabled(enabled: Boolean, onNotice: (String) -> Unit = {}) {
+        viewModelScope.launch {
+            settingsRepo.setRootOptimizationEnabled(enabled)
+            if (enabled) {
+                val res = withContext(Dispatchers.IO) {
+                    val check = RootTunnelTools.checkRoot(verifyWithSu = true)
+                    rootCheckState.value = check
+                    if (check.rootVerified) RootTunnelTools.applyKernelTcpOptimizations() else null
+                }
+                if (res != null) {
+                    TunnelStateHolder.addLog("ROOT", res.summary)
+                    onNotice(res.summary)
+                } else {
+                    val detail = rootCheckState.value.detail
+                    TunnelStateHolder.addLog("ROOT", "Root Mode armed — $detail")
+                    onNotice("Saved for later: $detail")
+                }
+            } else {
+                val restored = withContext(Dispatchers.IO) {
+                    if (rootCheckState.value.rootVerified) RootTunnelTools.restoreDefaultTcpSettings() else null
+                }
+                if (restored != null) {
+                    TunnelStateHolder.addLog("ROOT", restored.summary)
+                    onNotice(restored.summary)
+                } else {
+                    TunnelStateHolder.addLog("ROOT", "Root Kernel TCP Mode OFF")
+                }
+            }
+        }
+    }
+
+    fun checkRootAccess(onResult: (String) -> Unit = {}) {
+        if (isCheckingRoot.value) return
+        viewModelScope.launch {
+            isCheckingRoot.value = true
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    RootTunnelTools.checkRoot(verifyWithSu = true)
+                }
+                rootCheckState.value = result
+                TunnelStateHolder.addLog("ROOT", result.detail)
+                onResult(result.detail)
+            } finally {
+                isCheckingRoot.value = false
+            }
         }
     }
 

@@ -247,6 +247,9 @@ data class VpnSettings(
     val onlyCleanEntries: Boolean = true,
     val httpProxyAssist: Boolean = true,
     val autoReconnect: Boolean = true,
+    val bufferbloatGuardEnabled: Boolean = true, // R-TCP-inspired client-side RTT-inflation pacing guard
+    val hedgedConnectEnabled: Boolean = true, // OpenFlux/DarkTunnel-inspired dual-tunnel connect & DNS race
+    val rootOptimizationEnabled: Boolean = false, // Optional kernel BBR/sysctl tuning (requires real root later)
     // Optional privacy shields — ALL OFF by default per user choice
     val fullProtectionEnabled: Boolean = false,
     val stealthAdBlockerEnabled: Boolean = false,
@@ -262,6 +265,8 @@ data class VpnSettings(
             loadBalanceMode == LoadBalanceMode.BALANCED &&
             loadBalanceFailover &&
             enableDnsCache &&
+            bufferbloatGuardEnabled &&
+            hedgedConnectEnabled &&
             !gameUdpDirectRelay &&
             onlyCleanEntries &&
             httpProxyAssist &&

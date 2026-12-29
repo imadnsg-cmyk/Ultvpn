@@ -16,6 +16,8 @@ class NativeSshEngine(
     context: Context,
     protectSocket: (Socket) -> Boolean,
     enableHttpProxy: Boolean,
+    enableBufferbloatGuard: Boolean = true,
+    enableHedgedConnect: Boolean = true,
     onSocksPortReady: (Int) -> Unit,
     onHttpPortReady: (Int) -> Unit,
     onConnectedNode: (ServerNode, Long) -> Unit,
@@ -32,6 +34,8 @@ class NativeSshEngine(
         context = context,
         protectSocket = protectSocket,
         enableHttpProxy = enableHttpProxy,
+        enableBufferbloatGuard = enableBufferbloatGuard,
+        enableHedgedConnect = enableHedgedConnect,
         onSocksPortReady = onSocksPortReady,
         onHttpPortReady = onHttpPortReady,
         onConnectedNode = { entry, ms ->
@@ -112,6 +116,10 @@ class NativeSshEngine(
 
     fun triggerPoolFailover() {
         delegate.triggerPoolFailover()
+    }
+
+    fun notifyNetworkChanged() {
+        delegate.notifyNetworkChanged()
     }
 
     fun stop() {

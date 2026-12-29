@@ -396,6 +396,12 @@ private fun TabContent(
                 onToggleCleanOnly = { viewModel.setOnlyCleanEntries(it) },
                 onToggleHttpAssist = { viewModel.setHttpProxyAssist(it) },
                 onToggleAutoReconnect = { viewModel.setAutoReconnect(it) },
+                onToggleBufferbloatGuard = { viewModel.setBufferbloatGuardEnabled(it) },
+                onToggleHedgedConnect = { viewModel.setHedgedConnectEnabled(it) },
+                onToggleRootOptimization = { enabled, onNotice ->
+                    viewModel.setRootOptimizationEnabled(enabled, onNotice)
+                },
+                onCheckRoot = { onResult -> viewModel.checkRootAccess(onResult) },
                 onToggleFullProtection = { viewModel.setFullProtectionEnabled(it) },
                 onToggleStealthAdBlocker = { viewModel.setStealthAdBlockerEnabled(it) },
                 onToggleSimShield = { viewModel.setSimShieldEnabled(it) },

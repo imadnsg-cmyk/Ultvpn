@@ -46,6 +46,7 @@ class TunToSocksBridge(
     private val dnsFallbackIp: String = "1.1.1.1",
     private val mtu: Int = 1380,
     private val enableDnsCache: Boolean = true,
+    private val enableHedgedDns: Boolean = true,
     private val gameUdpDirectRelay: Boolean = false,
     private val stealthAdBlockerEnabled: Boolean = false,
     private val simShieldEnabled: Boolean = false,
@@ -90,10 +91,13 @@ class TunToSocksBridge(
         private const val FLAG_RST = 0x04
         private const val FLAG_PSH = 0x08
         private const val FLAG_ACK = 0x10
-        private const val MAX_CONCURRENT_SESSIONS = 512
+        private const val MAX_CONCURRENT_SESSIONS = 768
         private const val MAX_UDP_SESSIONS = 256
+        private const val TCP_CONNECTING_TIMEOUT_MS = 25_000L
+        private const val TCP_IDLE_TIMEOUT_MS = 180_000L
         private const val UDP_IDLE_TIMEOUT_MS = 60_000L
         private const val PRIORITY_GAME_UDP_IDLE_TIMEOUT_MS = 120_000L
+        private const val DNS_HEDGE_DELAY_MS = 180L
         private const val UDP_SEND_QUEUE_CAPACITY = 256
         private const val RELAY_CHUNK_SIZE = 64 * 1024
         private const val WINDOW_SCALE_SHIFT = 6 // 64x -> up to ~4 MB receive window
@@ -273,7 +277,15 @@ class TunToSocksBridge(
                     udpSessions.remove(k)
                     s.close()
                 }
+                val expiredTcp = tcpSessions.entries.filter { (_, session) ->
+                    val maxIdle = if (session.isConnected) TCP_IDLE_TIMEOUT_MS else TCP_CONNECTING_TIMEOUT_MS
+                    (now - session.lastActiveMs) > maxIdle
+                }
+                expiredTcp.forEach { (_, s) ->
+                    s.close(sendRst = false)
+                }
                 TunnelStateHolder.updateActiveUdpFlows(udpSessions.size)
+                TunnelStateHolder.updateActiveTcpFlows(tcpSessions.size)
             }
         }
     }
@@ -635,8 +647,13 @@ class TunToSocksBridge(
             return runCatching { prev.await() }.getOrNull()
         }
         return try {
-            val res = forwardDnsOverSocks5(targetIp, 53, query)
-                ?: forwardDnsOverSocks5(dnsFallbackIp, 53, query)
+            val res = if (enableHedgedDns) {
+                val secondaryIp = if (dnsFallbackIp != targetIp) dnsFallbackIp else if (targetIp == "1.1.1.1") "8.8.8.8" else "1.1.1.1"
+                resolveDnsHedged(targetIp, secondaryIp, query)
+            } else {
+                forwardDnsOverSocks5(targetIp, 53, query)
+                    ?: forwardDnsOverSocks5(dnsFallbackIp, 53, query)
+            }
             deferred.complete(res)
             res
         } catch (e: Exception) {
@@ -646,6 +663,40 @@ class TunToSocksBridge(
             inFlightDns.remove(key, deferred)
         }
     }
+
+    /**
+     * Hedged DNS resolution: queries primary immediately; if no reply arrives within 180ms,
+     * races the secondary resolver in parallel and returns whichever responds first.
+     */
+    private suspend fun resolveDnsHedged(primaryIp: String, secondaryIp: String, query: ByteArray): ByteArray? =
+        kotlinx.coroutines.coroutineScope {
+            val winner = kotlinx.coroutines.CompletableDeferred<ByteArray?>()
+            val primaryJob = launch {
+                val reply = forwardDnsOverSocks5(primaryIp, 53, query)
+                if (reply != null) winner.complete(reply)
+            }
+            val fast = kotlinx.coroutines.withTimeoutOrNull(DNS_HEDGE_DELAY_MS) {
+                primaryJob.join()
+                true
+            }
+            if (fast == true && winner.isCompleted) {
+                return@coroutineScope winner.await()
+            }
+            val backupJob = launch {
+                val reply = forwardDnsOverSocks5(secondaryIp, 53, query)
+                if (reply != null) winner.complete(reply)
+            }
+            val reaper = launch {
+                primaryJob.join()
+                backupJob.join()
+                winner.complete(null)
+            }
+            val result = winner.await()
+            primaryJob.cancel()
+            backupJob.cancel()
+            reaper.cancel()
+            result
+        }
 
     private fun handleTcp(packet: ByteArray, ihl: Int, totalLen: Int, srcIp: Int, dstIp: Int) {
         val srcPort = readU16(packet, ihl)
@@ -849,6 +900,8 @@ class TunToSocksBridge(
         @Volatile private var remoteSocket: Socket? = null
         @Volatile private var closed = false
         @Volatile private var connected = false
+        @Volatile var lastActiveMs: Long = System.currentTimeMillis()
+        val isConnected: Boolean get() = connected
         @Volatile private var clientFinSent = false
         @Volatile private var pendingFinSeq: Long? = null
 
@@ -876,6 +929,7 @@ class TunToSocksBridge(
 
         fun onClientAck(ack: Long, rawWindow: Int) {
             if (closed) return
+            lastActiveMs = System.currentTimeMillis()
             val scaledWin = if (clientSupportsWs) {
                 (rawWindow shl clientRcvShift).coerceAtLeast(0)
             } else {
@@ -925,6 +979,7 @@ class TunToSocksBridge(
                     }
                     remoteSocket = sock
                     connected = true
+                    lastActiveMs = System.currentTimeMillis()
                     onTcpFlowSuccess?.invoke()
                     sendSynAck()
 
@@ -997,6 +1052,7 @@ class TunToSocksBridge(
                         val n = remoteIn.read(readBuf)
                         if (n < 0) break
                         if (n == 0) continue
+                        lastActiveMs = System.currentTimeMillis()
                         var off = 0
                         while (off < n && !closed) {
                             waitForSendWindowIfNeeded()
@@ -1082,6 +1138,7 @@ class TunToSocksBridge(
 
         fun onClientData(seq: Long, data: ByteArray, isPsh: Boolean = true) {
             if (closed || data.isEmpty()) return
+            lastActiveMs = System.currentTimeMillis()
             var ackToSend = false
             synchronized(rxLock) {
                 if (closed) return
@@ -1192,6 +1249,7 @@ class TunToSocksBridge(
 
         fun onClientFin(finEndSeq: Long) {
             if (closed) return
+            lastActiveMs = System.currentTimeMillis()
             synchronized(rxLock) {
                 if (closed || clientFinSent) return
                 pendingFinSeq = finEndSeq
