@@ -23,25 +23,33 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.Radar
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -52,6 +60,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.GameProfile
@@ -63,6 +72,7 @@ import com.example.ui.theme.ElectricSky
 import com.example.ui.theme.PulseCyan
 import com.example.ui.theme.SignalAmber
 import com.example.ui.theme.SignalEmerald
+import com.example.vpn.KcptunBridge
 import java.util.Locale
 
 @Composable
@@ -75,6 +85,11 @@ fun GamesScreen(
     onSelectSplitMode: (SplitTunnelMode) -> Unit,
     onToggleGamePackage: (String) -> Unit,
     onBoostGame: (GameProfile, String?) -> Unit,
+    onToggleTcpQuickAck: (Boolean) -> Unit = {},
+    onToggleWifiLock: (Boolean) -> Unit = {},
+    onToggleParallelRace: (Boolean) -> Unit = {},
+    onToggleKcptun: (Boolean) -> Unit = {},
+    onSaveKcptunConfig: (String, Int, String, String, String, Int, Int) -> Unit = { _, _, _, _, _, _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     val bestAir = state.airResults.firstOrNull()
@@ -83,6 +98,14 @@ fun GamesScreen(
     val otherGames = remember(state.games) { state.games.filter { !it.isFavorite } }
     val chosenRegions = remember { mutableStateMapOf<String, String>() }
     var selectedTarget by remember { mutableStateOf(GameTargetRegion.EU_FRANKFURT) }
+    var kcpExpanded by remember { mutableStateOf(state.settings.kcptunEnabled) }
+    var kcpHost by remember(state.settings.kcptunServerHost) { mutableStateOf(state.settings.kcptunServerHost) }
+    var kcpPortText by remember(state.settings.kcptunServerPort) { mutableStateOf(state.settings.kcptunServerPort.toString()) }
+    var kcpKey by remember(state.settings.kcptunKey) { mutableStateOf(state.settings.kcptunKey) }
+    var kcpMode by remember(state.settings.kcptunMode) { mutableStateOf(state.settings.kcptunMode) }
+    var kcpCrypt by remember(state.settings.kcptunCrypt) { mutableStateOf(state.settings.kcptunCrypt) }
+    var kcpDataShards by remember(state.settings.kcptunDataShards) { mutableIntStateOf(state.settings.kcptunDataShards) }
+    var kcpParityShards by remember(state.settings.kcptunParityShards) { mutableIntStateOf(state.settings.kcptunParityShards) }
 
     Box(modifier = modifier.fillMaxSize()) {
         LazyColumn(
@@ -262,6 +285,76 @@ fun GamesScreen(
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            // Gaming Ping Pro (Immediate zero-VPS latency boosters)
+            item {
+                val s = state.settings
+                val m = state.metrics
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(1.dp, SignalEmerald.copy(alpha = 0.45f)),
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Speed,
+                                    contentDescription = null,
+                                    tint = SignalEmerald,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Gaming Ping Pro (Immediate)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = SignalEmerald.copy(alpha = 0.14f),
+                            ) {
+                                Text(
+                                    text = if (m.wifiLockActive) "WIFI LOCK" else "DSCP EF",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = SignalEmerald,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        GamePingToggleRow(
+                            title = "TCP_QUICKACK + 8s Timeout + DSCP EF",
+                            subtitle = "Eliminates 40ms delayed ACKs, cuts dead-socket stalls to 8s, marks game priority (0xB8)",
+                            checked = s.tcpQuickAckEnabled,
+                            onCheckedChange = onToggleTcpQuickAck,
+                            testTag = "toggle_tcp_quickack",
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        GamePingToggleRow(
+                            title = "Wi-Fi Low-Latency Chipset Lock",
+                            subtitle = "Acquires WIFI_MODE_FULL_LOW_LATENCY to stop Wi-Fi sleep ping spikes every 200ms",
+                            checked = s.lowLatencyWifiLockEnabled,
+                            onCheckedChange = onToggleWifiLock,
+                            testTag = "toggle_wifi_lock",
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        GamePingToggleRow(
+                            title = "Happy Eyeballs Parallel Connect Race",
+                            subtitle = "Races top 2 EU nodes concurrently on dial + locks 120s game DNS cache floor",
+                            checked = s.parallelStartRaceEnabled,
+                            onCheckedChange = onToggleParallelRace,
+                            testTag = "toggle_parallel_race",
+                        )
                     }
                 }
             }
@@ -467,6 +560,290 @@ fun GamesScreen(
                                         style = MaterialTheme.typography.labelMedium,
                                         color = PulseCyan,
                                     )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // xtaci/kcptun (KCP over UDP + Reed-Solomon FEC) Bridge Card
+            item {
+                val s = state.settings
+                val kcpOn = s.kcptunEnabled
+                val fecOverheadPct = KcptunBridge.estimateFecOverheadPercent(kcpDataShards, kcpParityShards)
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(
+                        1.dp,
+                        if (kcpOn) SignalAmber.copy(alpha = 0.7f) else ElectricSky.copy(alpha = 0.4f),
+                    ),
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.NetworkCheck,
+                                    contentDescription = null,
+                                    tint = if (kcpOn) SignalAmber else ElectricSky,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column {
+                                    Text(
+                                        text = "KCP + FEC (xtaci/kcptun)",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Text(
+                                        text = when {
+                                            state.metrics.kcptunActive -> "ACTIVE via KCP/UDP (+${KcptunBridge.estimateFecOverheadPercent(s.kcptunDataShards, s.kcptunParityShards)}% FEC)"
+                                            kcpOn && s.kcptunServerHost.isBlank() -> "Armed — enter a KCP server host below"
+                                            kcpOn -> "Armed -> ${s.kcptunServerHost}:${s.kcptunServerPort}"
+                                            else -> "TCP-over-KCP/UDP + FEC • Requires KCP VPS"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (state.metrics.kcptunActive) SignalEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            Switch(
+                                checked = kcpOn,
+                                onCheckedChange = { enabled ->
+                                    onToggleKcptun(enabled)
+                                    if (enabled) kcpExpanded = true
+                                },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                                    checkedTrackColor = SignalAmber,
+                                ),
+                                modifier = Modifier.testTag("toggle_kcptun"),
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        // Honest Bundle Warning
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            color = SignalAmber.copy(alpha = 0.12f),
+                            border = BorderStroke(1.dp, SignalAmber.copy(alpha = 0.35f)),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                verticalAlignment = Alignment.Top,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.WarningAmber,
+                                    contentDescription = null,
+                                    tint = SignalAmber,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Bundle Warning (+20% to +40% extra MB): KCP+FEC resends lost packets aggressively to flatten ping spikes on unstable links, so avoid on limited mobile bundles. Requires your own server/VPS running kcpserver fronting SSH:22.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = SignalAmber,
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { kcpExpanded = !kcpExpanded }
+                                .padding(horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = if (kcpExpanded) "Hide KCP Server Parameters" else "Configure KCP Server & FEC ($kcpDataShards:$kcpParityShards)",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = ElectricSky,
+                            )
+                            Icon(
+                                imageVector = if (kcpExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = if (kcpExpanded) "Collapse KCP settings" else "Expand KCP settings",
+                                tint = ElectricSky,
+                            )
+                        }
+
+                        AnimatedVisibility(visible = kcpExpanded) {
+                            Column(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    OutlinedTextField(
+                                        value = kcpHost,
+                                        onValueChange = { kcpHost = it },
+                                        label = { Text("KCP Server IP / Host") },
+                                        singleLine = true,
+                                        modifier = Modifier
+                                            .weight(2f)
+                                            .testTag("kcptun_host_input"),
+                                    )
+                                    OutlinedTextField(
+                                        value = kcpPortText,
+                                        onValueChange = { kcpPortText = it.filter { ch -> ch.isDigit() }.take(5) },
+                                        label = { Text("UDP Port") },
+                                        singleLine = true,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("kcptun_port_input"),
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(8.dp))
+                                OutlinedTextField(
+                                    value = kcpKey,
+                                    onValueChange = { kcpKey = it },
+                                    label = { Text("Pre-Shared Key (-key)") },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("kcptun_key_input"),
+                                )
+                                Spacer(modifier = Modifier.height(10.dp))
+
+                                Text(
+                                    text = "Mode (-mode)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    KcptunBridge.MODES.forEach { mode ->
+                                        val selected = kcpMode == mode
+                                        Surface(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .clickable { kcpMode = mode },
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (selected) ElectricSky.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                            border = BorderStroke(1.dp, if (selected) ElectricSky else MaterialTheme.colorScheme.outlineVariant),
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Text(
+                                                    text = mode,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = if (selected) ElectricSky else MaterialTheme.colorScheme.onSurface,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Text(
+                                    text = "Encryption (-crypt)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    KcptunBridge.CRYPTS.forEach { crypt ->
+                                        val selected = kcpCrypt == crypt
+                                        Surface(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .clickable { kcpCrypt = crypt },
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (selected) PulseCyan.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                            border = BorderStroke(1.dp, if (selected) PulseCyan else MaterialTheme.colorScheme.outlineVariant),
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Text(
+                                                    text = crypt,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (selected) PulseCyan else MaterialTheme.colorScheme.onSurface,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Text(
+                                    text = "FEC Recovery Shards (+$fecOverheadPct% Data Overhead)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = SignalAmber,
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    val fecPresets = listOf(
+                                        Triple("10:2", 10, 2),
+                                        Triple("10:3", 10, 3),
+                                        Triple("10:4", 10, 4),
+                                        Triple("Off", 0, 0),
+                                    )
+                                    fecPresets.forEach { (label, ds, ps) ->
+                                        val selected = kcpDataShards == ds && kcpParityShards == ps
+                                        Surface(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .clickable {
+                                                    kcpDataShards = ds
+                                                    kcpParityShards = ps
+                                                },
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (selected) SignalAmber.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                            border = BorderStroke(1.dp, if (selected) SignalAmber else MaterialTheme.colorScheme.outlineVariant),
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Text(
+                                                    text = label,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = if (selected) SignalAmber else MaterialTheme.colorScheme.onSurface,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Spacer(modifier = Modifier.height(12.dp))
+                                Button(
+                                    onClick = {
+                                        val port = kcpPortText.toIntOrNull()?.coerceIn(1, 65535) ?: 29900
+                                        onSaveKcptunConfig(kcpHost, port, kcpKey, kcpMode, kcpCrypt, kcpDataShards, kcpParityShards)
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = ElectricSky,
+                                        contentColor = MaterialTheme.colorScheme.onSecondary,
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .testTag("save_kcptun_button"),
+                                ) {
+                                    Text("Save & Apply KCP Config", style = MaterialTheme.typography.labelLarge)
                                 }
                             }
                         }
@@ -850,5 +1227,42 @@ private fun PriorityGameCard(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun GamePingToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    testTag: String,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                checkedTrackColor = SignalEmerald,
+            ),
+            modifier = Modifier.testTag(testTag),
+        )
     }
 }

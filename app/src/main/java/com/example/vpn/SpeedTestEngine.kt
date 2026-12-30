@@ -1,5 +1,6 @@
 package com.example.vpn
 
+import com.example.data.SpeedTestDataMode
 import com.example.data.SpeedTestPhase
 import com.example.data.SpeedTestRecord
 import com.example.data.SpeedTestState
@@ -24,16 +25,22 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
 /**
- * Multi-stream benchmark engine inspired by Ookla/Cloudflare:
- * - 5 rapid RTT probes for accurate ping, jitter, exit IP, and POP datacenter
- * - 4 parallel download streams (16 MB total) to saturate multipath tunnels
- * - 2 parallel upload streams (3 MB total) to measure sustained uplink throughput
+ * Adaptive benchmark engine:
+ * - Eco (~4 MB default): 2 parallel DL streams (3 MB max, 3.5s cap) + 2 UL streams (1 MB max, 3.5s cap)
+ * - Full (~22 MB optional): 4 parallel DL streams (16 MB max) + 4 UL streams (6 MB max)
+ * Tracks exact MB consumed per test and cumulatively per session.
  */
 class SpeedTestEngine {
     private val _state = MutableStateFlow(SpeedTestState())
     val state: StateFlow<SpeedTestState> = _state.asStateFlow()
 
-    suspend fun runSpeedTest() = withContext(Dispatchers.IO) {
+    fun setDataMode(mode: SpeedTestDataMode) {
+        _state.update { current ->
+            if (current.dataMode == mode) current else current.copy(dataMode = mode)
+        }
+    }
+
+    suspend fun runSpeedTest(mode: SpeedTestDataMode = _state.value.dataMode) = withContext(Dispatchers.IO) {
         if (_state.value.phase == SpeedTestPhase.PING ||
             _state.value.phase == SpeedTestPhase.DOWNLOAD ||
             _state.value.phase == SpeedTestPhase.UPLOAD
@@ -41,12 +48,18 @@ class SpeedTestEngine {
 
         val metrics = TunnelStateHolder.metrics.value
         val viaVpn = metrics.status == TunnelStatus.CONNECTED || metrics.status == TunnelStatus.RECONNECTING
+        val isHevCore = metrics.tunCoreLabel == "C Core"
         val useHttpFastPath = viaVpn && metrics.localHttpPort > 0
+        // When native C Core (hev + mapdns Fake-IP) is active without an HTTP proxy (e.g. WARP MASQUE),
+        // route normally through tun0 instead of raw SOCKS5 so Fake-IPs (100.64.x.x) are mapped back cleanly.
+        val useSocksProxy = viaVpn && !useHttpFastPath && !isHevCore && metrics.localSocksPort > 0
+        val isWarpMode = metrics.activeProtocolLabel == "WARP"
         val client = OkHttpClient.Builder()
             .connectionPool(ConnectionPool(8, 30, TimeUnit.SECONDS))
             .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .writeTimeout(12, TimeUnit.SECONDS)
+            .callTimeout((mode.maxPhaseSeconds.toLong() + 10L), TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .apply {
                 if (useHttpFastPath) {
@@ -56,9 +69,19 @@ class SpeedTestEngine {
                             java.net.InetSocketAddress("127.0.0.1", metrics.localHttpPort),
                         ),
                     )
+                } else if (useSocksProxy) {
+                    proxy(
+                        java.net.Proxy(
+                            java.net.Proxy.Type.SOCKS,
+                            java.net.InetSocketAddress("127.0.0.1", metrics.localSocksPort),
+                        ),
+                    )
                 }
             }
             .build()
+
+        val testBytes = AtomicLong(0L)
+        val baseSessionBytes = _state.value.sessionBytesUsed
 
         _state.update {
             it.copy(
@@ -73,16 +96,19 @@ class SpeedTestEngine {
                 colo = "",
                 viaVpn = viaVpn,
                 error = "",
+                dataMode = mode,
+                bytesUsed = 0L,
                 curvePoints = emptyList(),
             )
         }
 
         try {
-            // 1. Ping + Jitter + Exit IP (1 warmup + 5 measured warm RTT probes)
+            // 1. Ping + Jitter + Exit IP
             val rtts = mutableListOf<Double>()
             var ip = ""
             var colo = ""
-            repeat(6) { attempt ->
+            val pingCount = mode.pingProbes
+            repeat(pingCount) { attempt ->
                 var body = ""
                 var ms = 0.0
                 var lastErr: java.io.IOException? = null
@@ -98,6 +124,7 @@ class SpeedTestEngine {
                             if (!resp.isSuccessful) throw IllegalStateException("Trace HTTP ${resp.code}")
                             body = resp.body?.string().orEmpty()
                             ms = (System.nanoTime() - startNs) / 1_000_000.0
+                            testBytes.addAndGet((body.length + 512).toLong())
                         }
                         lastErr = null
                         break
@@ -114,11 +141,14 @@ class SpeedTestEngine {
                         if (colo.isBlank() && line.startsWith("colo=")) colo = line.removePrefix("colo=").trim()
                     }
                 }
+                val usedNow = testBytes.get()
                 _state.update {
                     it.copy(
-                        progress = 0.05f + (attempt + 1) * 0.032f,
+                        progress = 0.05f + ((attempt + 1).toFloat() / pingCount) * 0.20f,
                         exitIp = ip,
                         colo = colo,
+                        bytesUsed = usedNow,
+                        sessionBytesUsed = baseSessionBytes + usedNow,
                     )
                 }
             }
@@ -144,46 +174,83 @@ class SpeedTestEngine {
                 )
             }
 
-            // 2. Parallel 4-stream download throughput (4 x 4 MB = 16 MB)
-            val dlStreams = 4
-            val dlBytesPerStream = 4_000_000L
+            // 2. Parallel download throughput (capped cleanly by byte target & phase duration)
+            val dlStreams = mode.dlStreams
+            val dlBytesPerStream = mode.dlBytesPerStream
             val dlTotalTarget = dlStreams * dlBytesPerStream
             val dlTotal = AtomicLong(0L)
             val dlStartNs = System.nanoTime()
             val dlLastTickNs = AtomicLong(dlStartNs)
 
+            val dlUrls = if (isWarpMode) {
+                listOf(
+                    "https://proof.ovh.net/files/10Mb.dat",
+                    "https://cachefly.cachefly.net/10mb.test",
+                    "https://fsn1-speed.hetzner.com/100MB.bin",
+                )
+            } else {
+                listOf(
+                    "https://speed.cloudflare.com/__down?bytes=$dlBytesPerStream",
+                    "https://proof.ovh.net/files/10Mb.dat",
+                    "https://cachefly.cachefly.net/10mb.test",
+                    "https://fsn1-speed.hetzner.com/100MB.bin",
+                )
+            }
+            val lastDlError = java.util.concurrent.atomic.AtomicReference<String>("")
+
             coroutineScope {
-                (0 until dlStreams).map {
+                (0 until dlStreams).map { streamIdx ->
                     async(Dispatchers.IO) {
-                        val req = Request.Builder()
-                            .url("https://speed.cloudflare.com/__down?bytes=$dlBytesPerStream")
-                            .header("Cache-Control", "no-cache")
-                            .get()
-                            .build()
-                        client.newCall(req).execute().use { resp ->
-                            if (!resp.isSuccessful) return@use
-                            val stream = resp.body?.byteStream() ?: return@use
-                            val buf = ByteArray(64 * 1024)
-                            while (true) {
-                                val n = stream.read(buf)
-                                if (n < 0) break
-                                val current = dlTotal.addAndGet(n.toLong())
-                                val nowNs = System.nanoTime()
-                                val totalSec = ((nowNs - dlStartNs) / 1_000_000_000.0).coerceAtLeast(0.05)
-                                if (totalSec > 10.0) break
-                                val prev = dlLastTickNs.get()
-                                if ((nowNs - prev) >= 120_000_000L && dlLastTickNs.compareAndSet(prev, nowNs)) {
-                                    val mbps = (current * 8.0) / (totalSec * 1_000_000.0)
-                                    val frac = (current.toFloat() / dlTotalTarget.toFloat()).coerceIn(0f, 1f)
-                                    _state.update { st ->
-                                        st.copy(
-                                            liveMbps = mbps,
-                                            downloadMbps = mbps,
-                                            progress = 0.25f + frac * 0.40f,
-                                            curvePoints = (st.curvePoints + mbps.toFloat()).takeLast(36),
-                                        )
+                        var streamGotBytes = false
+                        for (dlUrl in dlUrls) {
+                            if (streamGotBytes) break
+                            val req = Request.Builder()
+                                .url(dlUrl)
+                                .header("Cache-Control", "no-cache")
+                                .header("Accept-Encoding", "identity")
+                                .get()
+                                .build()
+                            try {
+                                client.newCall(req).execute().use { resp ->
+                                    if (!resp.isSuccessful) {
+                                        lastDlError.compareAndSet("", "HTTP ${resp.code} ($dlUrl)")
+                                        return@use
+                                    }
+                                    val stream = resp.body?.byteStream() ?: return@use
+                                    val buf = ByteArray(64 * 1024)
+                                    var readForStream = 0L
+                                    while (readForStream < dlBytesPerStream) {
+                                        val n = stream.read(buf)
+                                        if (n < 0) break
+                                        streamGotBytes = true
+                                        readForStream += n.toLong()
+                                        val current = dlTotal.addAndGet(n.toLong())
+                                        val usedNow = testBytes.addAndGet(n.toLong())
+                                        val nowNs = System.nanoTime()
+                                        val totalSec = ((nowNs - dlStartNs) / 1_000_000_000.0).coerceAtLeast(0.05)
+                                        if (totalSec > mode.maxPhaseSeconds) break
+                                        val prev = dlLastTickNs.get()
+                                        if ((nowNs - prev) >= 120_000_000L && dlLastTickNs.compareAndSet(prev, nowNs)) {
+                                            val mbps = (current * 8.0) / (totalSec * 1_000_000.0)
+                                            val frac = maxOf(
+                                                (current.toFloat() / dlTotalTarget.toFloat()),
+                                                (totalSec / mode.maxPhaseSeconds).toFloat(),
+                                            ).coerceIn(0f, 1f)
+                                            _state.update { st ->
+                                                st.copy(
+                                                    liveMbps = mbps,
+                                                    downloadMbps = mbps,
+                                                    progress = 0.25f + frac * 0.40f,
+                                                    bytesUsed = usedNow,
+                                                    sessionBytesUsed = baseSessionBytes + usedNow,
+                                                    curvePoints = (st.curvePoints + mbps.toFloat()).takeLast(36),
+                                                )
+                                            }
+                                        }
                                     }
                                 }
+                            } catch (e: Exception) {
+                                lastDlError.compareAndSet("", e.message ?: e.javaClass.simpleName)
                             }
                         }
                     }
@@ -191,7 +258,10 @@ class SpeedTestEngine {
             }
             val finalDlSec = ((System.nanoTime() - dlStartNs) / 1_000_000_000.0).coerceAtLeast(0.05)
             val finalDlBytes = dlTotal.get()
-            if (finalDlBytes == 0L) throw IllegalStateException("Download stream received 0 bytes")
+            if (finalDlBytes == 0L) {
+                val detail = lastDlError.get().takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+                throw IllegalStateException("Download stream received 0 bytes$detail")
+            }
             val finalDlMbps = (finalDlBytes * 8.0) / (finalDlSec * 1_000_000.0)
 
             _state.update {
@@ -200,12 +270,14 @@ class SpeedTestEngine {
                     downloadMbps = finalDlMbps,
                     liveMbps = 0.0,
                     progress = 0.65f,
+                    bytesUsed = testBytes.get(),
+                    sessionBytesUsed = baseSessionBytes + testBytes.get(),
                 )
             }
 
-            // 3. Parallel 4-stream upload throughput (4 x 1.5 MB = 6 MB with 64 KB chunks)
-            val upStreams = 4
-            val upBytesPerStream = 1_500_000L
+            // 3. Parallel upload throughput (capped cleanly by byte target & phase duration)
+            val upStreams = mode.upStreams
+            val upBytesPerStream = mode.upBytesPerStream
             val upTotalTarget = upStreams * upBytesPerStream
             val upTotal = AtomicLong(0L)
             val upStartNs = System.nanoTime()
@@ -217,10 +289,10 @@ class SpeedTestEngine {
                         val streamWritten = AtomicLong(0L)
                         val body = object : RequestBody() {
                             override fun contentType() = "application/octet-stream".toMediaType()
-                            override fun contentLength() = upBytesPerStream
+                            override fun contentLength(): Long = upBytesPerStream
                             override fun writeTo(sink: BufferedSink) {
                                 streamWritten.set(0L)
-                                val chunk = ByteArray(64 * 1024)
+                                val chunk = ByteArray(32 * 1024)
                                 var remaining = upBytesPerStream
                                 while (remaining > 0L) {
                                     val toWrite = minOf(chunk.size.toLong(), remaining).toInt()
@@ -228,17 +300,23 @@ class SpeedTestEngine {
                                     remaining -= toWrite
                                     streamWritten.addAndGet(toWrite.toLong())
                                     val current = upTotal.addAndGet(toWrite.toLong())
+                                    val usedNow = testBytes.addAndGet(toWrite.toLong())
                                     val nowNs = System.nanoTime()
                                     val prev = upLastTickNs.get()
                                     if ((nowNs - prev) >= 120_000_000L && upLastTickNs.compareAndSet(prev, nowNs)) {
                                         val sec = ((nowNs - upStartNs) / 1_000_000_000.0).coerceAtLeast(0.05)
                                         val mbps = (current * 8.0) / (sec * 1_000_000.0)
-                                        val frac = (current.toFloat() / upTotalTarget.toFloat()).coerceIn(0f, 1f)
+                                        val frac = maxOf(
+                                            (current.toFloat() / upTotalTarget.toFloat()),
+                                            (sec / mode.maxPhaseSeconds).toFloat(),
+                                        ).coerceIn(0f, 1f)
                                         _state.update { st ->
                                             st.copy(
                                                 liveMbps = mbps,
                                                 uploadMbps = mbps,
                                                 progress = 0.65f + frac * 0.30f,
+                                                bytesUsed = usedNow,
+                                                sessionBytesUsed = baseSessionBytes + usedNow,
                                                 curvePoints = (st.curvePoints + mbps.toFloat()).takeLast(36),
                                             )
                                         }
@@ -262,6 +340,7 @@ class SpeedTestEngine {
             val finalUpSec = ((System.nanoTime() - upStartNs) / 1_000_000_000.0).coerceAtLeast(0.05)
             val verifiedUpBytes = upTotal.get().coerceAtLeast(0L)
             val finalUpMbps = (verifiedUpBytes * 8.0) / (finalUpSec * 1_000_000.0)
+            val totalUsedBytes = testBytes.get()
 
             val latestMetrics = TunnelStateHolder.metrics.value
             val record = SpeedTestRecord(
@@ -274,6 +353,8 @@ class SpeedTestEngine {
                 uploadMbps = finalUpMbps,
                 exitIp = ip,
                 colo = colo,
+                bytesUsed = totalUsedBytes,
+                dataModeLabel = mode.name.lowercase().replaceFirstChar { it.uppercase() },
             )
 
             _state.update {
@@ -288,14 +369,19 @@ class SpeedTestEngine {
                     exitIp = ip,
                     colo = colo,
                     viaVpn = viaVpn,
+                    bytesUsed = totalUsedBytes,
+                    sessionBytesUsed = baseSessionBytes + totalUsedBytes,
                     history = (listOf(record) + it.history).take(8),
                 )
             }
         } catch (e: Exception) {
+            val totalUsedBytes = testBytes.get()
             _state.update {
                 it.copy(
                     phase = SpeedTestPhase.FAILED,
                     progress = 0f,
+                    bytesUsed = totalUsedBytes,
+                    sessionBytesUsed = baseSessionBytes + totalUsedBytes,
                     error = e.message ?: "Speed test failed",
                 )
             }

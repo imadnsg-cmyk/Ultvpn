@@ -144,7 +144,13 @@ class ExampleUnitTest {
         val badges = com.example.data.ProtocolMode.entries.map { it.badge }.toSet()
         assertEquals(com.example.data.ProtocolMode.entries.size, badges.size)
         assertEquals(64, com.example.vpn.PulseVpnService.SSH_CHANNEL_WINDOW_PACKETS)
-        assertTrue(com.example.data.ProtocolMode.entries.all { it.displayName.contains("Imadlibrary") })
+        assertTrue(
+            com.example.data.ProtocolMode.entries
+                .filter { it.name.startsWith("IMAD_") }
+                .all { it.displayName.contains("Imadlibrary") },
+        )
+        assertTrue(com.example.data.ProtocolMode.entries.contains(com.example.data.ProtocolMode.WARP_MASQUE))
+        assertTrue(com.example.data.ProtocolMode.entries.contains(com.example.data.ProtocolMode.BYEDPI_DESYNC))
     }
 
     @Test
@@ -522,5 +528,249 @@ class ExampleUnitTest {
                 )
             }
         }
+    }
+
+    @Test
+    fun speedTestDataMode_ecoSavesBundleOverFull() {
+        val eco = com.example.data.SpeedTestDataMode.ECO
+        val full = com.example.data.SpeedTestDataMode.FULL
+        val ecoTotalMaxBytes = (eco.dlStreams * eco.dlBytesPerStream) + (eco.upStreams * eco.upBytesPerStream)
+        val fullTotalMaxBytes = (full.dlStreams * full.dlBytesPerStream) + (full.upStreams * full.upBytesPerStream)
+
+        assertEquals(4_000_000L, ecoTotalMaxBytes)
+        assertEquals(22_000_000L, fullTotalMaxBytes)
+        assertTrue("Eco mode must save >75% mobile data", ecoTotalMaxBytes * 4 < fullTotalMaxBytes)
+
+        val defaults = com.example.data.VpnSettings()
+        assertEquals(com.example.data.SpeedTestDataMode.ECO, defaults.speedTestDataMode)
+        assertTrue(defaults.dataSaverEnabled)
+        assertTrue(defaults.sshBannerSplitEnabled)
+        assertTrue(defaults.nativeCTunnelEnabled)
+        assertTrue(defaults.dynamicPoolScalingEnabled)
+    }
+
+    @Test
+    fun sshQuarantine_quarantinesAuthFailAndClosedAndExpires() {
+        com.imad.library.ImadSshTunnelEngine.clearQuarantine()
+        val t0 = 1_000_000L
+        assertTrue(com.imad.library.ImadSshTunnelEngine.quarantineIfBadNode("198.51.100.1", "Auth fail for methods 'password'", nowMs = t0))
+        assertTrue(com.imad.library.ImadSshTunnelEngine.quarantineIfBadNode("198.51.100.2", "Session closed after handshake", nowMs = t0))
+        assertFalse(com.imad.library.ImadSshTunnelEngine.quarantineIfBadNode("198.51.100.3", "Minor warning", nowMs = t0))
+
+        assertTrue(com.imad.library.ImadSshTunnelEngine.isIpQuarantined("198.51.100.1", nowMs = t0 + 60_000L))
+        assertTrue(com.imad.library.ImadSshTunnelEngine.isIpQuarantined("198.51.100.2", nowMs = t0 + 60_000L))
+        assertFalse(com.imad.library.ImadSshTunnelEngine.isIpQuarantined("198.51.100.3", nowMs = t0 + 60_000L))
+        assertFalse(com.imad.library.ImadSshTunnelEngine.isIpQuarantined("198.51.100.1", nowMs = t0 + 11 * 60_000L))
+        com.imad.library.ImadSshTunnelEngine.clearQuarantine()
+    }
+
+    @Test
+    fun hevTunnelBridge_generatesValidPipelineAndMapdnsYaml() {
+        val yml = com.example.vpn.HevTunnelBridge.buildConfigYaml(socksPort = 41234, mtu = 1320)
+        assertTrue(yml.contains("mtu: 1320"))
+        assertTrue(yml.contains("port: 41234"))
+        assertTrue(yml.contains("pipeline: true"))
+        assertTrue(yml.contains("udp: 'tcp'"))
+        assertTrue(yml.contains("address: ${com.example.vpn.HevTunnelBridge.MAPDNS_IPV4}"))
+        assertTrue(yml.contains("network: 100.64.0.0"))
+    }
+
+    @Test
+    fun kcptunBridge_estimatesFecOverheadAndBuildsValidArgs() {
+        assertEquals(30, com.example.vpn.KcptunBridge.estimateFecOverheadPercent(10, 3))
+        assertEquals(20, com.example.vpn.KcptunBridge.estimateFecOverheadPercent(10, 2))
+        assertEquals(40, com.example.vpn.KcptunBridge.estimateFecOverheadPercent(10, 4))
+        assertEquals(0, com.example.vpn.KcptunBridge.estimateFecOverheadPercent(0, 3))
+        assertEquals(0, com.example.vpn.KcptunBridge.estimateFecOverheadPercent(10, 0))
+
+        val cfg = com.example.vpn.KcptunBridge.Config(
+            serverHost = "198.51.100.10",
+            serverPort = 29900,
+            key = "secret-key",
+            crypt = "salsa20",
+            mode = "fast3",
+            mtu = 1350,
+            dataShards = 10,
+            parityShards = 3,
+        )
+        val args = com.example.vpn.KcptunBridge.buildCommandArgs(
+            binaryPath = "/data/app/libkcptun.so",
+            localTcpPort = 45001,
+            localUdpRelayPort = 45002,
+            config = cfg,
+        )
+        assertEquals("/data/app/libkcptun.so", args.first())
+        assertTrue(args.contains("-l"))
+        assertTrue(args.contains("127.0.0.1:45001"))
+        assertTrue(args.contains("-r"))
+        assertTrue(args.contains("127.0.0.1:45002"))
+        assertTrue(args.contains("-key"))
+        assertTrue(args.contains("secret-key"))
+        assertTrue(args.contains("-crypt"))
+        assertTrue(args.contains("salsa20"))
+        assertTrue(args.contains("-mode"))
+        assertTrue(args.contains("fast3"))
+        assertTrue(args.contains("-datashard"))
+        assertTrue(args.contains("-parityshard"))
+        assertTrue(args.contains("-nocomp"))
+        assertTrue(args.contains("-acknodelay"))
+        assertTrue(args.contains("-dscp"))
+        assertTrue(args.contains("46"))
+    }
+
+    @Test
+    fun vpnSettings_gamingPingProDefaultsAndSmartAuto() {
+        val defaults = com.example.data.VpnSettings()
+        assertTrue(defaults.tcpQuickAckEnabled)
+        assertTrue(defaults.lowLatencyWifiLockEnabled)
+        assertTrue(defaults.parallelStartRaceEnabled)
+        assertFalse(defaults.kcptunEnabled)
+        assertEquals(29900, defaults.kcptunServerPort)
+        assertEquals("fast3", defaults.kcptunMode)
+        assertEquals("aes-128", defaults.kcptunCrypt)
+        assertEquals(10, defaults.kcptunDataShards)
+        assertEquals(3, defaults.kcptunParityShards)
+        assertTrue("Default Gaming Ping Pro flags must keep Smart Auto true", defaults.isSmartAuto)
+
+        assertFalse(
+            "Enabling kcptun must mark custom mode (not Smart Auto)",
+            defaults.copy(kcptunEnabled = true).isSmartAuto,
+        )
+        assertFalse(
+            "Disabling TCP_QUICKACK must mark custom mode",
+            defaults.copy(tcpQuickAckEnabled = false).isSmartAuto,
+        )
+    }
+
+    @Test
+    fun tunnelStateHolder_updatesAndResetsPingProMetrics() {
+        com.example.vpn.TunnelStateHolder.setStatus(com.example.data.TunnelStatus.CONNECTED)
+        com.example.vpn.TunnelStateHolder.updatePingProState(kcptunActive = true, wifiLockActive = true)
+        val connected = com.example.vpn.TunnelStateHolder.metrics.value
+        assertTrue(connected.kcptunActive)
+        assertTrue(connected.wifiLockActive)
+
+        com.example.vpn.TunnelStateHolder.setStatus(com.example.data.TunnelStatus.DISCONNECTED)
+        val disconnected = com.example.vpn.TunnelStateHolder.metrics.value
+        assertFalse(disconnected.kcptunActive)
+        assertFalse(disconnected.wifiLockActive)
+    }
+
+    @Test
+    fun imadServerStore_selectProbeCandidatesPreventsUkNlFromStarvingTier0Eu() {
+        fun entry(region: String, idx: Int, lat: Int) = com.imad.library.ImadServerEntry(
+            id = "${region}_$idx",
+            ip = "198.51.$idx.${region.hashCode() and 0xFF}",
+            region = region,
+            sshPort = 22,
+            sshUsername = "u",
+            sshPassword = "p",
+            sshHostKey = "",
+            online = true,
+            latencyMs = lat,
+        )
+
+        val entries = buildList {
+            repeat(24) { add(entry("GB", it, 3)) }
+            repeat(23) { add(entry("NL", it, 7)) }
+            repeat(10) { add(entry("IT", it, 30)) }
+            repeat(8) { add(entry("RS", it, 35)) }
+            repeat(6) { add(entry("AT", it, 28)) }
+            repeat(15) { add(entry("DE", it, 15)) }
+            repeat(15) { add(entry("US", it, 85)) }
+        }
+
+        val selected = com.imad.library.ImadServerStore.selectProbeCandidates(
+            servers = entries,
+            regionFilter = "",
+            maxCandidates = 72,
+        )
+        assertEquals(72, selected.size)
+        assertEquals(10, selected.count { it.region == "IT" })
+        assertEquals(8, selected.count { it.region == "RS" })
+        assertEquals(6, selected.count { it.region == "AT" })
+        assertTrue("Expected DE nodes well represented, got ${selected.count { it.region == "DE" }}", selected.count { it.region == "DE" } >= 10)
+        assertEquals(1, selected.count { it.region == "US" })
+    }
+
+    @Test
+    fun imadSocketTuner_defaultsToBestEffortDscpCs0ForTcp() {
+        assertEquals(0x00, com.imad.library.ImadSocketTuner.DSCP_CS0)
+        assertEquals(0xB8, com.imad.library.ImadSocketTuner.DSCP_EF_GAMING)
+    }
+
+    @Test
+    fun usqueBridge_and_byeDpiBridge_buildValidCommandArgs() {
+        val h3Args = com.example.vpn.UsqueBridge.buildSocksCommandArgs(
+            binaryPath = "/data/libusque.so",
+            runtimeConfigPath = "/files/usque_runtime.json",
+            socksPort = 41001,
+            relayPort = 41002,
+            useHttp2 = false,
+            mtu = 1320,
+        )
+        assertEquals("/data/libusque.so", h3Args.first())
+        assertTrue(h3Args.contains("socks"))
+        assertFalse("HTTP/3 mode must not pass --http2", h3Args.contains("--http2"))
+        assertTrue(h3Args.contains("41001"))
+        assertTrue(h3Args.contains("41002"))
+        assertTrue(h3Args.contains("--always-reconnect"))
+        assertTrue(h3Args.contains("--no-tunnel-ipv6"))
+        assertFalse("Must preserve cert pinning (never pass --insecure)", h3Args.contains("--insecure"))
+        assertEquals("162.159.198.1", com.example.vpn.UsqueBridge.stripEndpointPort("162.159.198.1:443"))
+        assertEquals("162.159.198.2", com.example.vpn.UsqueBridge.stripEndpointPort(" 162.159.198.2 "))
+        assertEquals("[2606:4700::1]", com.example.vpn.UsqueBridge.stripEndpointPort("[2606:4700::1]"))
+
+        val warpHevYml = com.example.vpn.HevTunnelBridge.buildConfigYaml(
+            socksPort = 41001,
+            mtu = 1320,
+            udpMode = "udp",
+            pipeline = false,
+        )
+        assertTrue(warpHevYml.contains("udp: 'udp'"))
+        assertTrue(warpHevYml.contains("pipeline: false"))
+
+        val h2Args = com.example.vpn.UsqueBridge.buildSocksCommandArgs(
+            binaryPath = "/data/libusque.so",
+            runtimeConfigPath = "/files/usque_runtime.json",
+            socksPort = 41003,
+            relayPort = 41004,
+            useHttp2 = true,
+            mtu = 1600, // clamped to 1400
+        )
+        assertTrue(h2Args.contains("--http2"))
+        assertTrue(h2Args.contains("1400"))
+
+        val dpiArgs = com.example.vpn.ByeDpiBridge.buildCommandArgs(
+            binaryPath = "/data/libciadpi.so",
+            listenPort = 42001,
+            strategy = com.example.data.ByeDpiStrategy.BALANCED,
+        )
+        assertEquals("/data/libciadpi.so", dpiArgs.first())
+        assertTrue(dpiArgs.contains("127.0.0.1"))
+        assertTrue(dpiArgs.contains("42001"))
+        assertTrue(dpiArgs.contains("-U"))
+        assertTrue(dpiArgs.contains("-s1+s"))
+        assertTrue(dpiArgs.contains("-r1+s"))
+
+        val defaults = com.example.data.VpnSettings()
+        assertEquals(com.example.data.WarpTransport.AUTO, defaults.warpTransport)
+        assertEquals(com.example.data.ByeDpiStrategy.BALANCED, defaults.byeDpiStrategy)
+        assertFalse(defaults.copy(protocolMode = com.example.data.ProtocolMode.WARP_MASQUE).isSmartAuto)
+        assertFalse(defaults.copy(protocolMode = com.example.data.ProtocolMode.BYEDPI_DESYNC).isSmartAuto)
+    }
+
+    @Test
+    fun imadSshTunnelEngine_decideMultiHopWinner_picksStrictlyFasterPath() {
+        assertTrue(com.imad.library.ImadSshTunnelEngine.decideMultiHopWinner(oneHopRttMs = 84L, twoHopRttMs = 62L))
+        assertFalse(com.imad.library.ImadSshTunnelEngine.decideMultiHopWinner(oneHopRttMs = 34L, twoHopRttMs = 38L))
+        assertFalse(com.imad.library.ImadSshTunnelEngine.decideMultiHopWinner(oneHopRttMs = 50L, twoHopRttMs = 50L))
+        assertFalse(com.imad.library.ImadSshTunnelEngine.decideMultiHopWinner(oneHopRttMs = 40L, twoHopRttMs = -1L))
+        assertTrue(com.imad.library.ImadSshTunnelEngine.decideMultiHopWinner(oneHopRttMs = -1L, twoHopRttMs = 60L))
+
+        val defaults = com.example.data.VpnSettings()
+        assertFalse(defaults.smartMultiHopEnabled)
+        assertEquals("DE", defaults.relayExitRegion)
+        assertFalse(defaults.copy(smartMultiHopEnabled = true).isSmartAuto)
     }
 }

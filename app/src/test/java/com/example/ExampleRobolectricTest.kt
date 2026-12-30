@@ -98,6 +98,54 @@ class ExampleRobolectricTest {
         assertTrue(entries.all { it.sshPort == 22 && it.sshUsername.isNotBlank() && it.sshPassword.isNotBlank() })
     }
 
+    @Test
+    fun dnsCache_honorsGamingMinTtlFloor() {
+        val cache = DnsResponseCache(maxEntries = 16)
+        val query = buildDnsQuery(txId = 0x5511, labels = listOf("matchmaking", "riotgames", "com"))
+        // Upstream sends a tiny 5s TTL; gaming mode floor of 120s must keep it cached cleanly
+        val response = buildDnsResponse(
+            txId = 0x5511,
+            labels = listOf("matchmaking", "riotgames", "com"),
+            rcode = 0,
+            anCount = 1,
+            ttlSeconds = 5,
+        )
+        cache.put(query, response, minTtlSeconds = 120L)
+        val hit = cache.get(buildDnsQuery(txId = 0x7799, labels = listOf("matchmaking", "riotgames", "com")))
+        assertNotNull("Expected DNS cache hit under 120s gaming TTL floor", hit)
+        assertEquals(0x77.toByte(), hit!![0])
+        assertEquals(0x99.toByte(), hit[1])
+    }
+
+    @Test
+    fun realAssetProbeSelection_includesAllTier0AndTier1EuropeanHubs() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val entries = ImadServerStore.loadFromAssets(context)
+        val selected = ImadServerStore.selectProbeCandidates(
+            servers = entries,
+            regionFilter = "",
+            maxCandidates = 128,
+        )
+        assertEquals(128, selected.size)
+
+        val totalIt = entries.count { it.region == "IT" && it.online }
+        val totalRs = entries.count { it.region == "RS" && it.online }
+        val totalAt = entries.count { it.region == "AT" && it.online }
+        assertEquals(totalIt, selected.count { it.region == "IT" && it.online })
+        assertEquals(totalRs, selected.count { it.region == "RS" && it.online })
+        assertEquals(totalAt, selected.count { it.region == "AT" && it.online })
+        assertTrue("Expected >= 15 DE nodes probed, got ${selected.count { it.region == "DE" }}", selected.count { it.region == "DE" } >= 15)
+
+        val pkgInfo = context.packageManager.getPackageInfo(
+            context.packageName,
+            android.content.pm.PackageManager.GET_PERMISSIONS,
+        )
+        assertTrue(
+            "WAKE_LOCK permission must be declared for WifiManager low-latency lock",
+            pkgInfo.requestedPermissions?.contains(android.Manifest.permission.WAKE_LOCK) == true,
+        )
+    }
+
     private fun buildDnsQuery(txId: Int, labels: List<String>): ByteArray {
         val out = ArrayList<Byte>(32)
         out.add(((txId ushr 8) and 0xFF).toByte())

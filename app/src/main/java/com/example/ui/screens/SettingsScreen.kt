@@ -33,6 +33,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -53,15 +54,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.data.ByeDpiStrategy
 import com.example.data.DnsProvider
 import com.example.data.LoadBalanceMode
 import com.example.data.PoolHealth
 import com.example.data.ProtocolMode
 import com.example.data.TunnelStatus
+import com.example.data.WarpTransport
 import com.example.ui.DashboardUiState
 import com.example.ui.components.Formatters
 import com.example.ui.theme.ElectricSky
 import com.example.ui.theme.PulseCyan
+import com.example.vpn.ByeDpiBridge
+import com.example.vpn.UsqueBridge
 import com.example.ui.theme.SignalAmber
 import com.example.ui.theme.SignalEmerald
 import com.example.ui.theme.SignalRed
@@ -78,6 +83,11 @@ private val MTU_OPTIONS = listOf(
 fun SettingsScreen(
     state: DashboardUiState,
     onSelectProtocol: (ProtocolMode) -> Unit,
+    onSelectWarpTransport: (WarpTransport) -> Unit = {},
+    onSelectByeDpiStrategy: (ByeDpiStrategy) -> Unit = {},
+    onResetWarpKey: () -> Unit = {},
+    onToggleSmartMultiHop: (Boolean) -> Unit = {},
+    onSelectRelayExitRegion: (String) -> Unit = {},
     onSelectDns: (DnsProvider) -> Unit,
     onWorkerPoolChange: (Int) -> Unit,
     onWorkerPoolChangeFinished: () -> Unit = {},
@@ -92,6 +102,13 @@ fun SettingsScreen(
     onToggleAutoReconnect: (Boolean) -> Unit,
     onToggleBufferbloatGuard: (Boolean) -> Unit = {},
     onToggleHedgedConnect: (Boolean) -> Unit = {},
+    onToggleSshBannerSplit: (Boolean) -> Unit = {},
+    onToggleNativeCTunnel: (Boolean) -> Unit = {},
+    onToggleDynamicPoolScaling: (Boolean) -> Unit = {},
+    onToggleDataSaver: (Boolean) -> Unit = {},
+    onToggleTcpQuickAck: (Boolean) -> Unit = {},
+    onToggleWifiLock: (Boolean) -> Unit = {},
+    onToggleParallelRace: (Boolean) -> Unit = {},
     onToggleRootOptimization: (Boolean, (String) -> Unit) -> Unit = { _, _ -> },
     onCheckRoot: ((String) -> Unit) -> Unit = {},
     onToggleFullProtection: (Boolean) -> Unit = {},
@@ -175,6 +192,276 @@ fun SettingsScreen(
                             .testTag("apply_smart_auto_button"),
                     ) {
                         Text(if (s.isSmartAuto) "On" else "Reset", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Fast Engine Mode Switcher (Imadlibrary SSH vs WARP MASQUE vs ByeDPI)
+            val warpSupported = remember { UsqueBridge.isAvailable(context) }
+            val byeDpiSupported = remember { ByeDpiBridge.isAvailable(context) }
+            val isWarpSelected = s.protocolMode == ProtocolMode.WARP_MASQUE
+            val isByeDpiSelected = s.protocolMode == ProtocolMode.BYEDPI_DESYNC
+            val isSshSelected = !isWarpSelected && !isByeDpiSelected
+
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                border = BorderStroke(1.dp, PulseCyan.copy(alpha = 0.4f)),
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Rounded.RocketLaunch,
+                                contentDescription = null,
+                                tint = PulseCyan,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Tunnel Engine",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = PulseCyan.copy(alpha = 0.16f),
+                        ) {
+                            Text(
+                                text = s.protocolMode.badge,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PulseCyan,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        listOf(
+                            Triple("SSH", "EU Speed", isSshSelected to ProtocolMode.IMAD_TURBO),
+                            Triple("WARP", if (warpSupported) "Low Ping" else "ARM64", isWarpSelected to ProtocolMode.WARP_MASQUE),
+                            Triple("ByeDPI", "0ms DPI", isByeDpiSelected to ProtocolMode.BYEDPI_DESYNC),
+                        ).forEach { (title, sub, pair) ->
+                            val (active, targetMode) = pair
+                            Surface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 56.dp)
+                                    .clickable {
+                                        if (targetMode == ProtocolMode.WARP_MASQUE && !warpSupported) {
+                                            Toast.makeText(
+                                                context,
+                                                "WARP MASQUE requires ARM64 (use SSH or ByeDPI)",
+                                                Toast.LENGTH_SHORT,
+                                            ).show()
+                                        } else {
+                                            onSelectProtocol(targetMode)
+                                        }
+                                    }
+                                    .testTag("engine_chip_${targetMode.name.lowercase()}"),
+                                shape = MaterialTheme.shapes.small,
+                                color = if (active) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (active) PulseCyan else MaterialTheme.colorScheme.outlineVariant,
+                                ),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center,
+                                ) {
+                                    Text(
+                                        text = title,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (active) PulseCyan else MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Text(
+                                        text = sub,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    AnimatedVisibility(visible = isSshSelected) {
+                        Column(modifier = Modifier.padding(top = 10.dp)) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .clickable { onToggleSmartMultiHop(!s.smartMultiHopEnabled) }
+                                    .testTag("air_multihop_row"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                    Text(
+                                        text = "AIR 2-Hop Relay (GearUP-style)",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (s.smartMultiHopEnabled) PulseCyan else MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Text(
+                                        text = "Races 1-Hop vs Entry A → Exit B; keeps whichever has lower real ping",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = s.smartMultiHopEnabled,
+                                    onCheckedChange = onToggleSmartMultiHop,
+                                    modifier = Modifier.testTag("air_multihop_switch"),
+                                )
+                            }
+                            AnimatedVisibility(visible = s.smartMultiHopEnabled) {
+                                Column(modifier = Modifier.padding(top = 8.dp)) {
+                                    Text(
+                                        text = "Target Exit Hub (Game Server Region)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    val hubs = listOf("DE" to "🇩🇪 DE", "FR" to "🇫🇷 FR", "GB" to "🇬🇧 GB", "IT" to "🇮🇹 IT", "US" to "🇺🇸 US", "SG" to "🇸🇬 SG")
+                                    hubs.chunked(3).forEach { rowItems ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(bottom = 6.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            rowItems.forEach { (code, label) ->
+                                                val sel = s.relayExitRegion.equals(code, ignoreCase = true)
+                                                Surface(
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .heightIn(min = 48.dp)
+                                                        .clickable { onSelectRelayExitRegion(code) }
+                                                        .testTag("air_exit_${code.lowercase()}"),
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    color = if (sel) PulseCyan else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                                ) {
+                                                    Box(contentAlignment = Alignment.Center) {
+                                                        Text(
+                                                            text = label,
+                                                            style = MaterialTheme.typography.labelMedium,
+                                                            color = if (sel) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    AnimatedVisibility(visible = isWarpSelected) {
+                        Column(modifier = Modifier.padding(top = 10.dp)) {
+                            Text(
+                                text = "Cloudflare MASQUE (usque v5.0) — ~1ms added ping, H3 QUIC with auto H2 TCP fallback. Note: Cloudflare exits near you (some games block WARP IPs).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                WarpTransport.entries.forEach { t ->
+                                    val sel = s.warpTransport == t
+                                    Surface(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .clickable { onSelectWarpTransport(t) }
+                                            .testTag("warp_transport_${t.name.lowercase()}"),
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (sel) PulseCyan else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp)) {
+                                            Text(
+                                                text = t.badge,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = if (sel) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            OutlinedButton(
+                                onClick = {
+                                    onResetWarpKey()
+                                    Toast.makeText(context, "WARP key reset — will re-register on connect", Toast.LENGTH_SHORT).show()
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("warp_reset_key_button"),
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Text("Reset WARP Registration", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+
+                    AnimatedVisibility(visible = isByeDpiSelected) {
+                        Column(modifier = Modifier.padding(top = 10.dp)) {
+                            Text(
+                                text = if (byeDpiSupported) {
+                                    "ByeDPI (ciadpi v0.17.3) splits TLS/HTTP packets locally to bypass ISP DPI — 0ms added ping, keeps your real IP."
+                                } else {
+                                    "ByeDPI binary not found for this device ABI."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            ByeDpiStrategy.entries.chunked(2).forEach { pair ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    pair.forEach { st ->
+                                        val sel = s.byeDpiStrategy == st
+                                        Surface(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .clickable { onSelectByeDpiStrategy(st) }
+                                                .testTag("byedpi_strategy_${st.name.lowercase()}"),
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (sel) PulseCyan else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp)) {
+                                                Text(
+                                                    text = st.displayName,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (sel) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -779,10 +1066,80 @@ fun SettingsScreen(
 
                     SettingToggleRow(
                         title = "Hedged Connect & DNS Race",
-                        subtitle = "Races slow opens & DNS (>150ms) across 2 tunnels to cut 4G+ timeouts",
+                        subtitle = "Races stalled opens (>450ms) & DNS across 2 tunnels to cut 4G+ timeouts",
                         checked = s.hedgedConnectEnabled,
                         onCheckedChange = onToggleHedgedConnect,
                         testTag = "toggle_hedged_connect",
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    SettingToggleRow(
+                        title = "Bundle Data Saver (Eco)",
+                        subtitle = "Marks VPN metered on Android 10+ (blocks Play Store & background HD preloads), stops duplicate DNS, & defaults SpeedTest to ~4 MB",
+                        checked = s.dataSaverEnabled,
+                        onCheckedChange = onToggleDataSaver,
+                        testTag = "toggle_data_saver",
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    SettingToggleRow(
+                        title = "C Native TUN Core (hev-socks5)",
+                        subtitle = "Uses compiled C lwIP + epoll + pipeline engine (625 KB) for max speed & low battery when shields are off",
+                        checked = s.nativeCTunnelEnabled,
+                        onCheckedChange = onToggleNativeCTunnel,
+                        testTag = "toggle_native_c_tunnel",
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    SettingToggleRow(
+                        title = "SSH DPI Split (ByeDPI)",
+                        subtitle = "Splits initial SSH-2.0- banner segment cleanly & quarantines dead/auth-fail nodes automatically",
+                        checked = s.sshBannerSplitEnabled,
+                        onCheckedChange = onToggleSshBannerSplit,
+                        testTag = "toggle_ssh_banner_split",
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    SettingToggleRow(
+                        title = "Dynamic Pool Auto-Scaling",
+                        subtitle = "Auto-scales 2x -> 4x during heavy downloads and trims back down when idle",
+                        checked = s.dynamicPoolScalingEnabled,
+                        onCheckedChange = onToggleDynamicPoolScaling,
+                        testTag = "toggle_dynamic_pool_scaling",
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    SettingToggleRow(
+                        title = "TCP_QUICKACK & 8s Timeout",
+                        subtitle = "Disables 40ms kernel Delayed ACK & cuts dead half-open mobile stalls to 8 seconds",
+                        checked = s.tcpQuickAckEnabled,
+                        onCheckedChange = onToggleTcpQuickAck,
+                        testTag = "settings_toggle_tcp_quickack",
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    SettingToggleRow(
+                        title = "Wi-Fi Low-Latency Lock",
+                        subtitle = "Prevents Wi-Fi power-save sleep ping spikes during calls and gaming",
+                        checked = s.lowLatencyWifiLockEnabled,
+                        onCheckedChange = onToggleWifiLock,
+                        testTag = "settings_toggle_wifi_lock",
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    SettingToggleRow(
+                        title = "Happy Eyeballs Connect Race",
+                        subtitle = "Races top 2 fastest EU nodes in parallel for instant lowest-ping connect",
+                        checked = s.parallelStartRaceEnabled,
+                        onCheckedChange = onToggleParallelRace,
+                        testTag = "settings_toggle_parallel_race",
                     )
                 }
             }

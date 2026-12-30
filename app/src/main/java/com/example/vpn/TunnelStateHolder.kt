@@ -122,9 +122,25 @@ object TunnelStateHolder {
                 serverRateLimitKnown = if (resetSession) false else current.serverRateLimitKnown,
                 serverUpstreamLimitBps = if (resetSession) 0L else current.serverUpstreamLimitBps,
                 serverDownstreamLimitBps = if (resetSession) 0L else current.serverDownstreamLimitBps,
+                tunCoreLabel = if (resetSession) "" else current.tunCoreLabel,
+                kcptunActive = if (resetSession) false else current.kcptunActive,
+                wifiLockActive = if (resetSession) false else current.wifiLockActive,
             )
         }
         notifyWidget()
+    }
+
+    fun updateTunCoreLabel(label: String) {
+        _metrics.update { if (it.tunCoreLabel == label) it else it.copy(tunCoreLabel = label) }
+    }
+
+    fun updatePingProState(kcptunActive: Boolean? = null, wifiLockActive: Boolean? = null) {
+        _metrics.update {
+            it.copy(
+                kcptunActive = kcptunActive ?: it.kcptunActive,
+                wifiLockActive = wifiLockActive ?: it.wifiLockActive,
+            )
+        }
     }
 
     fun updateProxyPorts(socksPort: Int? = null, httpPort: Int? = null) {

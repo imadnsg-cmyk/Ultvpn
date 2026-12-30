@@ -38,7 +38,27 @@ class VpnSettingsRepository(private val context: Context) {
         val AUTO_RECONNECT = booleanPreferencesKey("auto_reconnect")
         val BUFFERBLOAT_GUARD_ENABLED = booleanPreferencesKey("bufferbloat_guard_enabled")
         val HEDGED_CONNECT_ENABLED = booleanPreferencesKey("hedged_connect_enabled")
+        val SSH_BANNER_SPLIT_ENABLED = booleanPreferencesKey("ssh_banner_split_enabled")
+        val NATIVE_C_TUNNEL_ENABLED = booleanPreferencesKey("native_c_tunnel_enabled")
+        val DYNAMIC_POOL_SCALING_ENABLED = booleanPreferencesKey("dynamic_pool_scaling_enabled")
+        val DATA_SAVER_ENABLED = booleanPreferencesKey("data_saver_enabled")
+        val SPEED_TEST_DATA_MODE = stringPreferencesKey("speed_test_data_mode")
         val ROOT_OPTIMIZATION_ENABLED = booleanPreferencesKey("root_optimization_enabled")
+        val TCP_QUICKACK_ENABLED = booleanPreferencesKey("tcp_quickack_enabled")
+        val LOW_LATENCY_WIFI_LOCK_ENABLED = booleanPreferencesKey("low_latency_wifi_lock_enabled")
+        val PARALLEL_START_RACE_ENABLED = booleanPreferencesKey("parallel_start_race_enabled")
+        val KCPTUN_ENABLED = booleanPreferencesKey("kcptun_enabled")
+        val KCPTUN_SERVER_HOST = stringPreferencesKey("kcptun_server_host")
+        val KCPTUN_SERVER_PORT = intPreferencesKey("kcptun_server_port")
+        val KCPTUN_KEY = stringPreferencesKey("kcptun_key")
+        val KCPTUN_MODE = stringPreferencesKey("kcptun_mode")
+        val KCPTUN_CRYPT = stringPreferencesKey("kcptun_crypt")
+        val KCPTUN_DATA_SHARDS = intPreferencesKey("kcptun_data_shards")
+        val KCPTUN_PARITY_SHARDS = intPreferencesKey("kcptun_parity_shards")
+        val WARP_TRANSPORT = stringPreferencesKey("warp_transport")
+        val BYEDPI_STRATEGY = stringPreferencesKey("byedpi_strategy")
+        val SMART_MULTI_HOP_ENABLED = booleanPreferencesKey("smart_multi_hop_enabled")
+        val RELAY_EXIT_REGION = stringPreferencesKey("relay_exit_region")
         val FULL_PROTECTION_ENABLED = booleanPreferencesKey("full_protection_enabled")
         val STEALTH_AD_BLOCKER_ENABLED = booleanPreferencesKey("stealth_ad_blocker_enabled")
         val SIM_SHIELD_ENABLED = booleanPreferencesKey("sim_shield_enabled")
@@ -61,6 +81,18 @@ class VpnSettingsRepository(private val context: Context) {
         val splitMode = prefs[Keys.SPLIT_TUNNEL_MODE]?.let { name ->
             runCatching { SplitTunnelMode.valueOf(name) }.getOrNull()
         } ?: SplitTunnelMode.FULL_DEVICE
+
+        val speedDataMode = prefs[Keys.SPEED_TEST_DATA_MODE]?.let { name ->
+            runCatching { SpeedTestDataMode.valueOf(name) }.getOrNull()
+        } ?: SpeedTestDataMode.ECO
+
+        val warpTransport = prefs[Keys.WARP_TRANSPORT]?.let { name ->
+            runCatching { WarpTransport.valueOf(name) }.getOrNull()
+        } ?: WarpTransport.AUTO
+
+        val byeDpiStrategy = prefs[Keys.BYEDPI_STRATEGY]?.let { name ->
+            runCatching { ByeDpiStrategy.valueOf(name) }.getOrNull()
+        } ?: ByeDpiStrategy.BALANCED
 
         val defaultPool = when (profile) {
             SpeedProfile.MAX_THROUGHPUT -> 4
@@ -93,7 +125,27 @@ class VpnSettingsRepository(private val context: Context) {
             autoReconnect = prefs[Keys.AUTO_RECONNECT] ?: true,
             bufferbloatGuardEnabled = prefs[Keys.BUFFERBLOAT_GUARD_ENABLED] ?: true,
             hedgedConnectEnabled = prefs[Keys.HEDGED_CONNECT_ENABLED] ?: true,
+            sshBannerSplitEnabled = prefs[Keys.SSH_BANNER_SPLIT_ENABLED] ?: true,
+            nativeCTunnelEnabled = prefs[Keys.NATIVE_C_TUNNEL_ENABLED] ?: true,
+            dynamicPoolScalingEnabled = prefs[Keys.DYNAMIC_POOL_SCALING_ENABLED] ?: true,
+            dataSaverEnabled = prefs[Keys.DATA_SAVER_ENABLED] ?: true,
+            speedTestDataMode = speedDataMode,
             rootOptimizationEnabled = prefs[Keys.ROOT_OPTIMIZATION_ENABLED] ?: false,
+            tcpQuickAckEnabled = prefs[Keys.TCP_QUICKACK_ENABLED] ?: true,
+            lowLatencyWifiLockEnabled = prefs[Keys.LOW_LATENCY_WIFI_LOCK_ENABLED] ?: true,
+            parallelStartRaceEnabled = prefs[Keys.PARALLEL_START_RACE_ENABLED] ?: true,
+            kcptunEnabled = prefs[Keys.KCPTUN_ENABLED] ?: false,
+            kcptunServerHost = prefs[Keys.KCPTUN_SERVER_HOST] ?: "",
+            kcptunServerPort = (prefs[Keys.KCPTUN_SERVER_PORT] ?: 29900).coerceIn(1, 65535),
+            kcptunKey = prefs[Keys.KCPTUN_KEY] ?: "nasme",
+            kcptunMode = prefs[Keys.KCPTUN_MODE] ?: "fast3",
+            kcptunCrypt = prefs[Keys.KCPTUN_CRYPT] ?: "aes-128",
+            kcptunDataShards = (prefs[Keys.KCPTUN_DATA_SHARDS] ?: 10).coerceIn(0, 64),
+            kcptunParityShards = (prefs[Keys.KCPTUN_PARITY_SHARDS] ?: 3).coerceIn(0, 64),
+            warpTransport = warpTransport,
+            byeDpiStrategy = byeDpiStrategy,
+            smartMultiHopEnabled = prefs[Keys.SMART_MULTI_HOP_ENABLED] ?: false,
+            relayExitRegion = (prefs[Keys.RELAY_EXIT_REGION] ?: "DE").ifBlank { "DE" },
             fullProtectionEnabled = prefs[Keys.FULL_PROTECTION_ENABLED] ?: false,
             stealthAdBlockerEnabled = prefs[Keys.STEALTH_AD_BLOCKER_ENABLED] ?: false,
             simShieldEnabled = prefs[Keys.SIM_SHIELD_ENABLED] ?: false,
@@ -243,6 +295,9 @@ class VpnSettingsRepository(private val context: Context) {
             prefs[Keys.ACTIVE_GAME_NAME] = label
             prefs[Keys.SELECTED_REGION] = bestRegion
             prefs[Keys.PINNED_SERVER_ID] = bestServerId ?: ""
+            prefs[Keys.TCP_QUICKACK_ENABLED] = true
+            prefs[Keys.LOW_LATENCY_WIFI_LOCK_ENABLED] = true
+            prefs[Keys.PARALLEL_START_RACE_ENABLED] = true
         }
     }
 
@@ -266,8 +321,80 @@ class VpnSettingsRepository(private val context: Context) {
         context.vpnPrefsDataStore.edit { it[Keys.HEDGED_CONNECT_ENABLED] = enabled }
     }
 
+    suspend fun setSshBannerSplitEnabled(enabled: Boolean) {
+        context.vpnPrefsDataStore.edit { it[Keys.SSH_BANNER_SPLIT_ENABLED] = enabled }
+    }
+
+    suspend fun setNativeCTunnelEnabled(enabled: Boolean) {
+        context.vpnPrefsDataStore.edit { it[Keys.NATIVE_C_TUNNEL_ENABLED] = enabled }
+    }
+
+    suspend fun setDynamicPoolScalingEnabled(enabled: Boolean) {
+        context.vpnPrefsDataStore.edit { it[Keys.DYNAMIC_POOL_SCALING_ENABLED] = enabled }
+    }
+
+    suspend fun setDataSaverEnabled(enabled: Boolean) {
+        context.vpnPrefsDataStore.edit { it[Keys.DATA_SAVER_ENABLED] = enabled }
+    }
+
+    suspend fun setSpeedTestDataMode(mode: SpeedTestDataMode) {
+        context.vpnPrefsDataStore.edit { it[Keys.SPEED_TEST_DATA_MODE] = mode.name }
+    }
+
     suspend fun setRootOptimizationEnabled(enabled: Boolean) {
         context.vpnPrefsDataStore.edit { it[Keys.ROOT_OPTIMIZATION_ENABLED] = enabled }
+    }
+
+    suspend fun setTcpQuickAckEnabled(enabled: Boolean) {
+        context.vpnPrefsDataStore.edit { it[Keys.TCP_QUICKACK_ENABLED] = enabled }
+    }
+
+    suspend fun setLowLatencyWifiLockEnabled(enabled: Boolean) {
+        context.vpnPrefsDataStore.edit { it[Keys.LOW_LATENCY_WIFI_LOCK_ENABLED] = enabled }
+    }
+
+    suspend fun setParallelStartRaceEnabled(enabled: Boolean) {
+        context.vpnPrefsDataStore.edit { it[Keys.PARALLEL_START_RACE_ENABLED] = enabled }
+    }
+
+    suspend fun setKcptunEnabled(enabled: Boolean) {
+        context.vpnPrefsDataStore.edit { it[Keys.KCPTUN_ENABLED] = enabled }
+    }
+
+    suspend fun updateKcptunConfig(
+        serverHost: String,
+        serverPort: Int,
+        key: String,
+        mode: String,
+        crypt: String,
+        dataShards: Int,
+        parityShards: Int,
+    ) {
+        context.vpnPrefsDataStore.edit { prefs ->
+            prefs[Keys.KCPTUN_SERVER_HOST] = serverHost.trim()
+            prefs[Keys.KCPTUN_SERVER_PORT] = serverPort.coerceIn(1, 65535)
+            prefs[Keys.KCPTUN_KEY] = key
+            prefs[Keys.KCPTUN_MODE] = mode
+            prefs[Keys.KCPTUN_CRYPT] = crypt
+            prefs[Keys.KCPTUN_DATA_SHARDS] = dataShards.coerceIn(0, 64)
+            prefs[Keys.KCPTUN_PARITY_SHARDS] = parityShards.coerceIn(0, 64)
+        }
+    }
+
+    suspend fun setWarpTransport(transport: WarpTransport) {
+        context.vpnPrefsDataStore.edit { it[Keys.WARP_TRANSPORT] = transport.name }
+    }
+
+    suspend fun setByeDpiStrategy(strategy: ByeDpiStrategy) {
+        context.vpnPrefsDataStore.edit { it[Keys.BYEDPI_STRATEGY] = strategy.name }
+    }
+
+    suspend fun setSmartMultiHopEnabled(enabled: Boolean) {
+        context.vpnPrefsDataStore.edit { it[Keys.SMART_MULTI_HOP_ENABLED] = enabled }
+    }
+
+    suspend fun setRelayExitRegion(region: String) {
+        context.vpnPrefsDataStore.edit { it[Keys.RELAY_EXIT_REGION] = region.ifBlank { "DE" }.uppercase() }
     }
 
     suspend fun setFullProtectionEnabled(enabled: Boolean) {
@@ -316,6 +443,15 @@ class VpnSettingsRepository(private val context: Context) {
             prefs[Keys.AUTO_RECONNECT] = true
             prefs[Keys.BUFFERBLOAT_GUARD_ENABLED] = true
             prefs[Keys.HEDGED_CONNECT_ENABLED] = true
+            prefs[Keys.SSH_BANNER_SPLIT_ENABLED] = true
+            prefs[Keys.NATIVE_C_TUNNEL_ENABLED] = true
+            prefs[Keys.DYNAMIC_POOL_SCALING_ENABLED] = true
+            prefs[Keys.DATA_SAVER_ENABLED] = true
+            prefs[Keys.TCP_QUICKACK_ENABLED] = true
+            prefs[Keys.LOW_LATENCY_WIFI_LOCK_ENABLED] = true
+            prefs[Keys.PARALLEL_START_RACE_ENABLED] = true
+            prefs[Keys.KCPTUN_ENABLED] = false
+            prefs[Keys.SMART_MULTI_HOP_ENABLED] = false
             prefs[Keys.FULL_PROTECTION_ENABLED] = false
             prefs[Keys.STEALTH_AD_BLOCKER_ENABLED] = false
             prefs[Keys.SIM_SHIELD_ENABLED] = false

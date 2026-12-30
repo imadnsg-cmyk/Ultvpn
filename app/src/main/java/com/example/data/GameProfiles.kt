@@ -173,10 +173,12 @@ object GameCatalog {
         return ALL.map { game ->
             val foundPkg = game.packageNames.firstOrNull { pkg ->
                 runCatching {
-                    pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0))
-                }.recoverCatching {
-                    @Suppress("DEPRECATION")
-                    pm.getPackageInfo(pkg, 0)
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                        pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0))
+                    } else {
+                        @Suppress("DEPRECATION")
+                        pm.getPackageInfo(pkg, 0)
+                    }
                 }.isSuccess
             }
             game.copy(installedPackage = foundPkg)

@@ -18,6 +18,15 @@ class NativeSshEngine(
     enableHttpProxy: Boolean,
     enableBufferbloatGuard: Boolean = true,
     enableHedgedConnect: Boolean = true,
+    enableSshBannerSplit: Boolean = true,
+    enableTcpQuickAck: Boolean = true,
+    enableParallelStartRace: Boolean = true,
+    dscpTos: Int = com.imad.library.ImadSocketTuner.DSCP_CS0,
+    overrideDialHost: String = "",
+    overrideDialPort: Int = 0,
+    enableSmartMultiHop: Boolean = false,
+    relayExitRegion: String = "",
+    onRouteLabelChanged: (String) -> Unit = {},
     onSocksPortReady: (Int) -> Unit,
     onHttpPortReady: (Int) -> Unit,
     onConnectedNode: (ServerNode, Long) -> Unit,
@@ -36,6 +45,15 @@ class NativeSshEngine(
         enableHttpProxy = enableHttpProxy,
         enableBufferbloatGuard = enableBufferbloatGuard,
         enableHedgedConnect = enableHedgedConnect,
+        enableSshBannerSplit = enableSshBannerSplit,
+        enableTcpQuickAck = enableTcpQuickAck,
+        enableParallelStartRace = enableParallelStartRace,
+        dscpTos = dscpTos,
+        overrideDialHost = overrideDialHost,
+        overrideDialPort = overrideDialPort,
+        enableSmartMultiHop = enableSmartMultiHop,
+        relayExitRegion = relayExitRegion,
+        onRouteLabelChanged = onRouteLabelChanged,
         onSocksPortReady = onSocksPortReady,
         onHttpPortReady = onHttpPortReady,
         onConnectedNode = { entry, ms ->
@@ -120,6 +138,10 @@ class NativeSshEngine(
 
     fun notifyNetworkChanged() {
         delegate.notifyNetworkChanged()
+    }
+
+    fun scalePoolTo(target: Int) {
+        delegate.scalePoolTo(target)
     }
 
     fun stop() {

@@ -19,6 +19,7 @@
 # Keep Home Screen Widget receiver and Data models
 -keep class com.example.widget.PulseVpnWidgetProvider { *; }
 -keep class com.example.data.** { *; }
+-keep class hev.htproxy.** { *; }
 
 # Suppress optional warning noise from OkHttp / Okio / Conscrypt
 -dontwarn okhttp3.**

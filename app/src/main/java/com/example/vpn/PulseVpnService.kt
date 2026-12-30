@@ -13,6 +13,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.ProxyInfo
 import android.net.VpnService
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
@@ -20,10 +21,12 @@ import com.example.MainActivity
 import com.example.PulseVpnApp
 import com.example.R
 import com.example.data.ProtocolMode
+import com.example.data.SpeedProfile
 import com.example.data.SplitTunnelMode
 import com.example.data.TunnelStatus
 import com.example.data.VpnSettings
 import com.imad.library.ImadRegions
+import com.imad.library.ImadSocketTuner
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -44,6 +47,10 @@ class PulseVpnService : VpnService() {
     private val tunSetupMutex = Mutex()
     private val isRunning = AtomicBoolean(false)
     private var imadEngine: NativeSshEngine? = null
+    private var kcptunBridge: KcptunBridge? = null
+    private var usqueBridge: UsqueBridge? = null
+    private var byeDpiBridge: ByeDpiBridge? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private var tunInterface: ParcelFileDescriptor? = null
     private var bridge: TunToSocksBridge? = null
     private var bandwidthSamplerJob: Job? = null
@@ -82,6 +89,15 @@ class PulseVpnService : VpnService() {
 
     @Volatile
     private var lastLoggedTunnelCount: Int = -1
+
+    @Volatile
+    private var usingHevTunnel: Boolean = false
+
+    @Volatile
+    private var baseConfiguredPoolSize: Int = 2
+
+    @Volatile
+    private var currentScaledPoolSize: Int = 2
 
     companion object {
         const val ACTION_CONNECT = "com.example.vpn.ACTION_CONNECT"
@@ -159,9 +175,17 @@ class PulseVpnService : VpnService() {
                 serviceScope.launch {
                     lifecycleMutex.withLock {
                         if (isRunning.get()) {
-                            TunnelStateHolder.setStatus(TunnelStatus.RECONNECTING)
-                            TunnelStateHolder.addLog("IMAD", "Rotating Imadlibrary tunnel pool...")
-                            runCatching { imadEngine?.triggerPoolFailover() }
+                            if (usqueBridge != null || byeDpiBridge != null) {
+                                TunnelStateHolder.setStatus(TunnelStatus.RECONNECTING)
+                                TunnelStateHolder.addLog("VPN", "Restarting ${activeSettings.protocolMode.badge} tunnel...")
+                                stopTunnelInternal(updateStatusToDisconnected = false)
+                                delay(150L)
+                                startTunnelLocked()
+                            } else {
+                                TunnelStateHolder.setStatus(TunnelStatus.RECONNECTING)
+                                TunnelStateHolder.addLog("IMAD", "Rotating Imadlibrary tunnel pool...")
+                                runCatching { imadEngine?.triggerPoolFailover() }
+                            }
                         }
                     }
                 }
@@ -244,6 +268,7 @@ class PulseVpnService : VpnService() {
                 if (now - lastNetworkChangeMs < NETWORK_CHANGE_DEBOUNCE_MS) return
                 lastNetworkChangeMs = now
                 TunnelStateHolder.addLog("NET", "Network switched — refreshing tunnel pool...")
+                runCatching { (application as PulseVpnApp).container.serverRepository.invalidateProbeCache() }
                 imadEngine?.notifyNetworkChanged()
             }
         }
@@ -284,6 +309,18 @@ class PulseVpnService : VpnService() {
                 protocolLabel = settings.protocolMode.badge,
             )
 
+            // Alternate engine 1: Cloudflare WARP MASQUE (usque v5.0.0 — H3 QUIC with H2 TCP fallback)
+            if (settings.protocolMode == ProtocolMode.WARP_MASQUE) {
+                startWarpMasqueLocked(settings)
+                return
+            }
+
+            // Alternate engine 2: ByeDPI local DPI split (ciadpi v0.17.3 — 0ms overhead, direct IP)
+            if (settings.protocolMode == ProtocolMode.BYEDPI_DESYNC) {
+                startByeDpiLocked(settings)
+                return
+            }
+
             // Fast live SSH:22 RTT race from THIS device's network so we pick the truly
             // lowest-ping healthy servers before dialing.
             if (settings.pinnedServerId.isBlank()) {
@@ -301,8 +338,59 @@ class PulseVpnService : VpnService() {
                 }
             }
 
+            // Start optional xtaci/kcptun KCP+FEC bridge if enabled and user configured a KCP-capable server
+            var kcpLocalTcpPort = 0
+            if (settings.kcptunEnabled) {
+                if (settings.kcptunServerHost.isBlank()) {
+                    TunnelStateHolder.addLog(
+                        "KCP",
+                        "KCP bridge is ON but server host is empty — using direct Imadlibrary SSH",
+                        false,
+                    )
+                } else {
+                    val kcp = KcptunBridge(
+                        context = applicationContext,
+                        protectUdpSocket = { udpSock -> protect(udpSock) },
+                        onBytesTransferred = { sent, recv ->
+                            TunnelStateHolder.recordBytesTransferred(sent, recv)
+                            refreshBandwidthNotification(force = false)
+                        },
+                        onLog = { tag, msg, err -> TunnelStateHolder.addLog(tag, msg, err) },
+                    )
+                    val startedPort = kcp.start(
+                        KcptunBridge.Config(
+                            serverHost = settings.kcptunServerHost,
+                            serverPort = settings.kcptunServerPort,
+                            key = settings.kcptunKey,
+                            crypt = settings.kcptunCrypt,
+                            mode = settings.kcptunMode,
+                            mtu = minOf(settings.mtu, 1350),
+                            dataShards = settings.kcptunDataShards,
+                            parityShards = settings.kcptunParityShards,
+                        ),
+                    )
+                    if (startedPort != null && startedPort > 0) {
+                        kcptunBridge = kcp
+                        kcpLocalTcpPort = startedPort
+                        TunnelStateHolder.updatePingProState(kcptunActive = true)
+                    } else {
+                        TunnelStateHolder.updatePingProState(kcptunActive = false)
+                    }
+                }
+            }
+
+            // Acquire low-latency Wi-Fi chipset lock to eliminate DTIM sleep ping spikes
+            val lockOk = acquireWifiLowLatencyLockIfEnabled(settings)
+            TunnelStateHolder.updatePingProState(wifiLockActive = lockOk)
+
+            // Standard CS0 (0x00) on multiplexed SSH TCP prevents carrier/WMM AC_VO throttling
+            val dscpTos = ImadSocketTuner.DSCP_CS0
+
             val poolConfig = LoadBalancePolicy.computeImadPoolConfig(settings)
+            val useAirHop = settings.smartMultiHopEnabled && kcpLocalTcpPort <= 0 && settings.pinnedServerId.isBlank()
             val effectivePoolSize = when {
+                kcpLocalTcpPort > 0 -> 1
+                useAirHop -> 1
                 settings.pinnedServerId.isNotBlank() -> 1
                 settings.protocolMode == ProtocolMode.IMAD_SINGLE -> 1
                 settings.protocolMode == ProtocolMode.IMAD_MAX_POOL -> maxOf(poolConfig.tunnelPoolSize, 6)
@@ -311,6 +399,8 @@ class PulseVpnService : VpnService() {
 
             lastLoggedTunnelCount = -1
             lastAutoReconnectMs = 0L
+            baseConfiguredPoolSize = effectivePoolSize
+            currentScaledPoolSize = effectivePoolSize
             TunnelStateHolder.configureLoadBalanceTarget(effectivePoolSize)
 
             val candidates = if (settings.pinnedServerId.isNotBlank()) {
@@ -329,7 +419,7 @@ class PulseVpnService : VpnService() {
 
             TunnelStateHolder.addLog(
                 "IMAD",
-                "Starting Imadlibrary engine (mode=${settings.protocolMode.badge}, pool=${effectivePoolSize}x, httpFastPath=$wantsFastHttp, rtcpGuard=${settings.bufferbloatGuardEnabled}, hedged=${settings.hedgedConnectEnabled}, MTU=${settings.mtu}, 2MB win) over ${candidates.size} node(s)",
+                "Starting Imadlibrary engine (mode=${settings.protocolMode.badge}, pool=${effectivePoolSize}x, quickAck=${settings.tcpQuickAckEnabled}, wifiLock=$lockOk, kcp=${kcpLocalTcpPort > 0}, saver=${settings.dataSaverEnabled}, MTU=${settings.mtu})",
             )
 
             if (settings.rootOptimizationEnabled) {
@@ -346,6 +436,20 @@ class PulseVpnService : VpnService() {
                 enableHttpProxy = wantsFastHttp,
                 enableBufferbloatGuard = settings.bufferbloatGuardEnabled,
                 enableHedgedConnect = settings.hedgedConnectEnabled,
+                enableSshBannerSplit = settings.sshBannerSplitEnabled,
+                enableTcpQuickAck = settings.tcpQuickAckEnabled,
+                enableParallelStartRace = settings.parallelStartRaceEnabled,
+                dscpTos = dscpTos,
+                overrideDialHost = if (kcpLocalTcpPort > 0) "127.0.0.1" else "",
+                overrideDialPort = kcpLocalTcpPort,
+                enableSmartMultiHop = settings.smartMultiHopEnabled && kcpLocalTcpPort <= 0 && settings.pinnedServerId.isBlank(),
+                relayExitRegion = settings.relayExitRegion,
+                onRouteLabelChanged = { routeLabel ->
+                    TunnelStateHolder.updateServerInfo(
+                        activeServerLabel = "AIR • $routeLabel",
+                        protocolLabel = if (routeLabel.contains("→")) "2-HOP" else settings.protocolMode.badge,
+                    )
+                },
                 onSocksPortReady = { port ->
                     if (!isRunning.get() || imadEngine !== thisEngine) return@NativeSshEngine
                     socksPort = port
@@ -377,11 +481,13 @@ class PulseVpnService : VpnService() {
                     } else {
                         "Imad • $regionDisplay"
                     }
+                    val currentLabel = TunnelStateHolder.metrics.value.activeServerLabel
+                    val keepAirLabel = useAirHop && currentLabel.startsWith("AIR • ")
                     TunnelStateHolder.updateServerInfo(
                         activeRegion = node.region,
                         activeServerIp = node.ip,
-                        activeServerLabel = nodeLabel,
-                        protocolLabel = settings.protocolMode.badge,
+                        activeServerLabel = if (keepAirLabel) currentLabel else nodeLabel,
+                        protocolLabel = if (keepAirLabel && currentLabel.contains("→")) "2-HOP" else settings.protocolMode.badge,
                     )
                     TunnelStateHolder.updateServerRateLimits(0L, 0L)
                     TunnelStateHolder.addLog(
@@ -422,9 +528,132 @@ class PulseVpnService : VpnService() {
         }
     }
 
-    private fun handleEngineDropOrError(reason: String) {
+    private suspend fun startWarpMasqueLocked(settings: VpnSettings) {
+        if (!UsqueBridge.isAvailable(applicationContext)) {
+            val msg = "WARP MASQUE (libusque.so) requires an ARM64 device. Switch to Imadlibrary Turbo or ByeDPI."
+            TunnelStateHolder.addLog("WARP", msg, isError = true)
+            handleEngineDropOrError(msg, allowRetry = false)
+            return
+        }
+        val lockOk = acquireWifiLowLatencyLockIfEnabled(settings)
+        TunnelStateHolder.updatePingProState(kcptunActive = false, wifiLockActive = lockOk)
+        TunnelStateHolder.configureLoadBalanceTarget(1)
+        baseConfiguredPoolSize = 1
+        currentScaledPoolSize = 1
+        TunnelStateHolder.updateServerInfo(
+            activeRegion = "WARP",
+            activeServerLabel = "WARP • ${settings.warpTransport.badge}",
+            protocolLabel = ProtocolMode.WARP_MASQUE.badge,
+        )
+        updateNotification(
+            title = "NASME • WARP MASQUE",
+            text = "Connecting Cloudflare MASQUE (${settings.warpTransport.displayName})...",
+        )
+        var thisBridge: UsqueBridge? = null
+        val bridge = UsqueBridge(
+            context = applicationContext,
+            protectUdpSocket = { sock -> protect(sock) },
+            protectTcpSocket = { sock -> protect(sock) },
+            onBytesTransferred = { sent, recv ->
+                TunnelStateHolder.recordBytesTransferred(sent, recv)
+                refreshBandwidthNotification(force = false)
+            },
+            onLog = { tag, msg, isErr -> TunnelStateHolder.addLog(tag, msg, isErr) },
+            onDisconnected = { reason ->
+                if (!userRequestedStop && isRunning.get() && usqueBridge === thisBridge) {
+                    TunnelStateHolder.addLog("WARP", "Disconnected: $reason", isError = true)
+                    handleEngineDropOrError(reason)
+                }
+            },
+        )
+        thisBridge = bridge
+        usqueBridge = bridge
+        val res = bridge.start(transport = settings.warpTransport, mtu = minOf(settings.mtu, 1400))
+        if (res == null || !isRunning.get() || userRequestedStop) {
+            usqueBridge = null
+            runCatching { bridge.stop() }
+            if (isRunning.get() && !userRequestedStop) {
+                handleEngineDropOrError("Cloudflare WARP MASQUE failed to connect")
+            }
+            return
+        }
+        socksPort = res.socksPort
+        httpPort = 0
+        lastConnectedAtMs = System.currentTimeMillis()
+        TunnelStateHolder.updateProxyPorts(socksPort = res.socksPort, httpPort = 0)
+        TunnelStateHolder.updateActiveTunnelCount(1)
+        TunnelStateHolder.updateServerInfo(
+            activeRegion = "WARP",
+            activeServerIp = res.endpointIp,
+            activeServerLabel = "WARP • ${res.transportUsed.label}",
+            protocolLabel = ProtocolMode.WARP_MASQUE.badge,
+        )
+        TunnelStateHolder.setStatus(TunnelStatus.CONNECTED)
+        establishVpnInterfaceIfReady()
+        startBandwidthSampler()
+        updateNotification(
+            title = "NASME • WARP (${res.transportUsed.label})",
+            text = "Cloudflare MASQUE connected • Low Ping",
+        )
+    }
+
+    private suspend fun startByeDpiLocked(settings: VpnSettings) {
+        if (!ByeDpiBridge.isAvailable(applicationContext)) {
+            val msg = "ByeDPI (libciadpi.so) is missing for this device ABI."
+            TunnelStateHolder.addLog("DPI", msg, isError = true)
+            handleEngineDropOrError(msg, allowRetry = false)
+            return
+        }
+        val lockOk = acquireWifiLowLatencyLockIfEnabled(settings)
+        TunnelStateHolder.updatePingProState(kcptunActive = false, wifiLockActive = lockOk)
+        TunnelStateHolder.configureLoadBalanceTarget(1)
+        baseConfiguredPoolSize = 1
+        currentScaledPoolSize = 1
+        var thisBridge: ByeDpiBridge? = null
+        val bridge = ByeDpiBridge(
+            context = applicationContext,
+            onLog = { tag, msg, isErr -> TunnelStateHolder.addLog(tag, msg, isErr) },
+            onDisconnected = { reason ->
+                if (!userRequestedStop && isRunning.get() && byeDpiBridge === thisBridge) {
+                    TunnelStateHolder.addLog("DPI", "Disconnected: $reason", isError = true)
+                    handleEngineDropOrError(reason)
+                }
+            },
+        )
+        thisBridge = bridge
+        byeDpiBridge = bridge
+        val port = bridge.start(settings.byeDpiStrategy)
+        if (port == null || !isRunning.get() || userRequestedStop) {
+            byeDpiBridge = null
+            runCatching { bridge.stop() }
+            if (isRunning.get() && !userRequestedStop) {
+                handleEngineDropOrError("ByeDPI failed to start")
+            }
+            return
+        }
+        socksPort = port
+        httpPort = 0
+        lastConnectedAtMs = System.currentTimeMillis()
+        TunnelStateHolder.updateProxyPorts(socksPort = port, httpPort = 0)
+        TunnelStateHolder.updateActiveTunnelCount(1)
+        TunnelStateHolder.updateServerInfo(
+            activeRegion = "DPI",
+            activeServerIp = "Direct",
+            activeServerLabel = "ByeDPI • ${settings.byeDpiStrategy.displayName}",
+            protocolLabel = ProtocolMode.BYEDPI_DESYNC.badge,
+        )
+        TunnelStateHolder.setStatus(TunnelStatus.CONNECTED)
+        establishVpnInterfaceIfReady()
+        startBandwidthSampler()
+        updateNotification(
+            title = "NASME • ByeDPI",
+            text = "${settings.byeDpiStrategy.displayName} • 0ms direct path",
+        )
+    }
+
+    private fun handleEngineDropOrError(reason: String, allowRetry: Boolean = true) {
         if (userRequestedStop) return
-        val canRetry = activeSettings.autoReconnect
+        val canRetry = allowRetry && activeSettings.autoReconnect
         if (lastConnectedAtMs > 0L && System.currentTimeMillis() - lastConnectedAtMs >= HEALTHY_SESSION_RESET_MS) {
             reconnectAttempt = 0
         }
@@ -471,8 +700,12 @@ class PulseVpnService : VpnService() {
     private suspend fun establishVpnInterfaceIfReady() {
         tunSetupMutex.withLock {
             if (!isRunning.get() || tunInterface != null) return
+            val isWarpMode = activeSettings.protocolMode == ProtocolMode.WARP_MASQUE
+            val isByeDpiMode = activeSettings.protocolMode == ProtocolMode.BYEDPI_DESYNC
             val shieldsBlockHttpProxy = activeSettings.stealthAdBlockerEnabled || activeSettings.simShieldEnabled
             val wantsHttpProxy = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                !isWarpMode &&
+                !isByeDpiMode &&
                 !shieldsBlockHttpProxy &&
                 (activeSettings.httpProxyAssist || activeSettings.protocolMode == ProtocolMode.IMAD_FAST_PATH)
             var waited = 0
@@ -485,19 +718,46 @@ class PulseVpnService : VpnService() {
             if (currentSocks <= 0 || tunInterface != null || !isRunning.get()) return
             try {
                 val effectiveMtu = activeSettings.mtu.coerceIn(1280, 1500)
+                val strictZeroLeak = activeSettings.fullProtectionEnabled || activeSettings.simShieldEnabled
+                val effectiveGameUdp = if (strictZeroLeak) false else activeSettings.gameUdpDirectRelay
+                val wantsHevNative = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                    activeSettings.nativeCTunnelEnabled &&
+                    !isByeDpiMode &&
+                    !activeSettings.stealthAdBlockerEnabled &&
+                    !activeSettings.simShieldEnabled &&
+                    !effectiveGameUdp &&
+                    activeSettings.activeGameName.isBlank() &&
+                    activeSettings.protocolMode != ProtocolMode.IMAD_SINGLE
+
+                val tunAddrIpv4 = if (wantsHevNative) HevTunnelBridge.TUN_IPV4 else "10.10.10.2"
                 val builder = Builder()
                     .setSession("NASME")
                     .setMtu(effectiveMtu)
-                    .addAddress("10.10.10.2", 32)
+                    .addAddress(tunAddrIpv4, 32)
                     .addRoute("0.0.0.0", 0)
-                    .addDnsServer(activeSettings.dnsProvider.primaryIp)
-                    .addDnsServer(activeSettings.dnsProvider.secondaryIp)
-                    .setBlocking(true)
+                    .setBlocking(!wantsHevNative)
 
-                // Capture IPv6 into TUN (where TunToSocksBridge drops it) to prevent dual-stack
-                // 4G+/Wi-Fi IPv6 leaks — forces apps to fall back cleanly to tunneled IPv4.
+                if (wantsHevNative) {
+                    builder.addDnsServer(HevTunnelBridge.MAPDNS_IPV4)
+                } else {
+                    builder.addDnsServer(activeSettings.dnsProvider.primaryIp)
+                    builder.addDnsServer(activeSettings.dnsProvider.secondaryIp)
+                }
+
+                // Honor metered cellular networks / Bundle Data Saver so Android Play Store & cloud sync
+                // don't treat the VPN as free Wi-Fi and drain mobile data in the background.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val cm = getSystemService(ConnectivityManager::class.java)
+                    val markMetered = activeSettings.dataSaverEnabled || (cm?.isActiveNetworkMetered == true)
+                    builder.setMetered(markMetered)
+                    if (markMetered) {
+                        TunnelStateHolder.addLog("DATA", "Bundle Saver active: VPN marked metered to block OS background preloads")
+                    }
+                }
+
+                // Capture IPv6 into TUN so dual-stack 4G+/Wi-Fi IPv6 traffic falls back cleanly to IPv4.
                 runCatching {
-                    builder.addAddress("fd00:10:10::2", 128)
+                    builder.addAddress(HevTunnelBridge.TUN_IPV6, 128)
                     builder.addRoute("::", 0)
                 }
 
@@ -509,7 +769,6 @@ class PulseVpnService : VpnService() {
                 }
 
                 // Per-App Split Tunneling (forced to FULL_DEVICE while Full Protection or SIM Shield is ON)
-                val strictZeroLeak = activeSettings.fullProtectionEnabled || activeSettings.simShieldEnabled
                 val effectiveSplitMode = if (strictZeroLeak) {
                     SplitTunnelMode.FULL_DEVICE
                 } else {
@@ -520,7 +779,11 @@ class PulseVpnService : VpnService() {
                 }
                 when (effectiveSplitMode) {
                     SplitTunnelMode.SELECTED_GAMES_ONLY -> {
-                        val allowed = activeSettings.selectedGamePackages
+                        val allowed = if (isByeDpiMode) {
+                            activeSettings.selectedGamePackages - packageName
+                        } else {
+                            activeSettings.selectedGamePackages
+                        }
                         var added = 0
                         allowed.forEach { pkg ->
                             runCatching {
@@ -531,11 +794,18 @@ class PulseVpnService : VpnService() {
                         if (added > 0) {
                             TunnelStateHolder.addLog("GAME", "Game-Only mode active for $added app(s) — zero background lag!")
                         } else {
+                            if (isByeDpiMode) {
+                                runCatching { builder.addDisallowedApplication(packageName) }
+                            }
                             TunnelStateHolder.addLog("GAME", "No installed game packages selected; falling back to full-device VPN")
                         }
                     }
                     SplitTunnelMode.BYPASS_SELECTED -> {
-                        val bypassed = activeSettings.selectedGamePackages
+                        val bypassed = if (isByeDpiMode) {
+                            activeSettings.selectedGamePackages + packageName
+                        } else {
+                            activeSettings.selectedGamePackages
+                        }
                         var skipped = 0
                         bypassed.forEach { pkg ->
                             runCatching {
@@ -544,44 +814,85 @@ class PulseVpnService : VpnService() {
                             }
                         }
                         if (skipped > 0) {
-                            TunnelStateHolder.addLog("GAME", "Bypassed $skipped game(s) directly to ISP for lowest native ping")
+                            TunnelStateHolder.addLog("GAME", "Bypassed $skipped app(s) directly to ISP")
                         }
                     }
-                    SplitTunnelMode.FULL_DEVICE -> Unit
+                    SplitTunnelMode.FULL_DEVICE -> {
+                        if (isByeDpiMode) {
+                            runCatching { builder.addDisallowedApplication(packageName) }
+                            TunnelStateHolder.addLog("DPI", "Excluded app process from TUN so ciadpi routes directly (0ms, no loop)")
+                        }
+                    }
                 }
 
                 val pfd = builder.establish()
                     ?: throw IllegalStateException("VpnService.Builder.establish() returned null")
                 tunInterface = pfd
 
-                val poolConfig = LoadBalancePolicy.computeImadPoolConfig(activeSettings)
-                val effectiveGameUdp = if (strictZeroLeak) false else activeSettings.gameUdpDirectRelay
-                val packetBridge = TunToSocksBridge(
-                    tunFd = pfd,
-                    socksHost = "127.0.0.1",
-                    socksPort = currentSocks,
-                    dnsFallbackIp = activeSettings.dnsProvider.primaryIp,
-                    mtu = effectiveMtu,
-                    enableDnsCache = activeSettings.enableDnsCache,
-                    enableHedgedDns = activeSettings.hedgedConnectEnabled,
-                    gameUdpDirectRelay = effectiveGameUdp,
-                    stealthAdBlockerEnabled = activeSettings.stealthAdBlockerEnabled,
-                    simShieldEnabled = activeSettings.simShieldEnabled,
-                    maxConnectRetries = poolConfig.maxConnectRetries,
-                    protectUdpSocket = { sock -> protect(sock) },
-                    onTcpFlowRetry = { TunnelStateHolder.recordTcpFlowRetry() },
-                    onTcpFlowSuccess = { TunnelStateHolder.recordTcpFlowSuccess() },
-                    onTcpFlowFailure = {
-                        val streak = TunnelStateHolder.recordTcpFlowFailure()
-                        maybeTriggerPoolFailover(streak)
-                    },
-                )
-                bridge = packetBridge
-                packetBridge.start()
-                TunnelStateHolder.addLog(
-                    "TUN",
-                    "TUN active (${poolConfig.tunnelPoolSize}x Imadlibrary pool, adBlock=${activeSettings.stealthAdBlockerEnabled}, simShield=${activeSettings.simShieldEnabled}, strictLock=$strictZeroLeak, MTU=$effectiveMtu) -> SOCKS5 :$currentSocks",
-                )
+                val startedHev = if (wantsHevNative) {
+                    val hevUdpMode = if (isWarpMode) "udp" else "tcp"
+                    val hevPipeline = !isWarpMode
+                    HevTunnelBridge.start(
+                        context = applicationContext,
+                        tunFd = pfd,
+                        socksPort = currentSocks,
+                        mtu = effectiveMtu,
+                        udpMode = hevUdpMode,
+                        pipeline = hevPipeline,
+                    )
+                } else false
+
+                if (startedHev) {
+                    usingHevTunnel = true
+                    TunnelStateHolder.updateTunCoreLabel("C Core")
+                    TunnelStateHolder.addLog(
+                        "HEV",
+                        if (isWarpMode) {
+                            "Native C core active for WARP (udp=associate, pipeline=off, MTU=$effectiveMtu) -> SOCKS5 :$currentSocks"
+                        } else {
+                            "Native C core active (hev-socks5-tunnel v2.21 lwIP/epoll + pipeline + mapdns, MTU=$effectiveMtu) -> SOCKS5 :$currentSocks"
+                        },
+                    )
+                } else {
+                    usingHevTunnel = false
+                    if (wantsHevNative) {
+                        TunnelStateHolder.addLog("HEV", "Native C core unavailable — falling back to Kotlin TUN bridge")
+                    }
+                    TunnelStateHolder.updateTunCoreLabel("Kotlin")
+                    val poolConfig = LoadBalancePolicy.computeImadPoolConfig(activeSettings)
+                    val isGamingTun = activeSettings.activeGameName.isNotBlank() ||
+                        activeSettings.speedProfile == SpeedProfile.LOW_LATENCY ||
+                        activeSettings.protocolMode == ProtocolMode.IMAD_SINGLE
+                    val packetBridge = TunToSocksBridge(
+                        tunFd = pfd,
+                        socksHost = "127.0.0.1",
+                        socksPort = currentSocks,
+                        dnsFallbackIp = activeSettings.dnsProvider.primaryIp,
+                        mtu = effectiveMtu,
+                        enableDnsCache = activeSettings.enableDnsCache,
+                        enableHedgedDns = activeSettings.hedgedConnectEnabled && !activeSettings.dataSaverEnabled,
+                        gameUdpDirectRelay = effectiveGameUdp,
+                        stealthAdBlockerEnabled = activeSettings.stealthAdBlockerEnabled,
+                        simShieldEnabled = activeSettings.simShieldEnabled,
+                        gamingModeActive = isGamingTun,
+                        enableTcpQuickAck = activeSettings.tcpQuickAckEnabled,
+                        maxConnectRetries = poolConfig.maxConnectRetries,
+                        allowDirectUdpDnsFallback = isByeDpiMode && !strictZeroLeak,
+                        protectUdpSocket = { sock -> protect(sock) },
+                        onTcpFlowRetry = { TunnelStateHolder.recordTcpFlowRetry() },
+                        onTcpFlowSuccess = { TunnelStateHolder.recordTcpFlowSuccess() },
+                        onTcpFlowFailure = {
+                            val streak = TunnelStateHolder.recordTcpFlowFailure()
+                            maybeTriggerPoolFailover(streak)
+                        },
+                    )
+                    bridge = packetBridge
+                    packetBridge.start()
+                    TunnelStateHolder.addLog(
+                        "TUN",
+                        "TUN active (${poolConfig.tunnelPoolSize}x Imadlibrary pool, adBlock=${activeSettings.stealthAdBlockerEnabled}, simShield=${activeSettings.simShieldEnabled}, strictLock=$strictZeroLeak, MTU=$effectiveMtu) -> SOCKS5 :$currentSocks",
+                    )
+                }
             } catch (e: Exception) {
                 TunnelStateHolder.addLog("TUN", "TUN setup error: ${e.message}", isError = true)
             }
@@ -624,24 +935,98 @@ class PulseVpnService : VpnService() {
     }
 
     private fun cleanupResources() {
+        if (usingHevTunnel) {
+            HevTunnelBridge.stop()
+            usingHevTunnel = false
+        }
         runCatching { bridge?.stop() }
         bridge = null
         runCatching { tunInterface?.close() }
         tunInterface = null
         runCatching { imadEngine?.stop() }
         imadEngine = null
+        runCatching { usqueBridge?.stop() }
+        usqueBridge = null
+        runCatching { byeDpiBridge?.stop() }
+        byeDpiBridge = null
+        runCatching { kcptunBridge?.stop() }
+        kcptunBridge = null
+        releaseWifiLowLatencyLock()
+        TunnelStateHolder.updatePingProState(kcptunActive = false, wifiLockActive = false)
         socksPort = 0
         httpPort = 0
+    }
+
+    private fun acquireWifiLowLatencyLockIfEnabled(settings: VpnSettings): Boolean {
+        if (!settings.lowLatencyWifiLockEnabled) return false
+        return runCatching {
+            val wm = applicationContext.getSystemService(WifiManager::class.java) ?: return false
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            val lock = wifiLock ?: wm.createWifiLock(mode, "NASME:LowLatencyWifiLock").apply {
+                setReferenceCounted(false)
+            }.also { wifiLock = it }
+            if (!lock.isHeld) lock.acquire()
+            lock.isHeld
+        }.getOrDefault(false)
+    }
+
+    private fun releaseWifiLowLatencyLock() {
+        runCatching {
+            val lock = wifiLock ?: return
+            if (lock.isHeld) lock.release()
+        }
+        wifiLock = null
     }
 
     private fun startBandwidthSampler() {
         bandwidthSamplerJob?.cancel()
         bandwidthSamplerJob = serviceScope.launch {
+            var heavySeconds = 0
+            var idleSeconds = 0
             while (isActive && isRunning.get()) {
                 delay(1000L)
                 if (!isRunning.get()) break
                 TunnelStateHolder.sampleBandwidthWindow()
                 refreshBandwidthNotification(force = false)
+
+                val s = activeSettings
+                val canDynamicScale = s.dynamicPoolScalingEnabled &&
+                    s.pinnedServerId.isBlank() &&
+                    s.protocolMode != ProtocolMode.IMAD_SINGLE &&
+                    s.protocolMode != ProtocolMode.WARP_MASQUE &&
+                    s.protocolMode != ProtocolMode.BYEDPI_DESYNC &&
+                    s.activeGameName.isBlank() &&
+                    baseConfiguredPoolSize in 2..4
+                if (canDynamicScale) {
+                    val m = TunnelStateHolder.metrics.value
+                    val combinedBps = m.downBytesPerSec + m.upBytesPerSec
+                    if (combinedBps >= 1_500_000L || m.activeTcpFlows >= 6) {
+                        heavySeconds++
+                        idleSeconds = 0
+                        val burstTarget = minOf(6, baseConfiguredPoolSize + 2)
+                        if (heavySeconds >= 2 && currentScaledPoolSize < burstTarget) {
+                            currentScaledPoolSize = burstTarget
+                            TunnelStateHolder.configureLoadBalanceTarget(burstTarget)
+                            imadEngine?.scalePoolTo(burstTarget)
+                        }
+                    } else if (combinedBps < 150_000L && m.activeTcpFlows <= 2) {
+                        heavySeconds = 0
+                        idleSeconds++
+                        if (idleSeconds >= 20 && currentScaledPoolSize > baseConfiguredPoolSize) {
+                            currentScaledPoolSize = baseConfiguredPoolSize
+                            TunnelStateHolder.configureLoadBalanceTarget(baseConfiguredPoolSize)
+                            imadEngine?.scalePoolTo(baseConfiguredPoolSize)
+                        }
+                    } else {
+                        heavySeconds = 0
+                        idleSeconds = 0
+                    }
+                }
             }
         }
     }

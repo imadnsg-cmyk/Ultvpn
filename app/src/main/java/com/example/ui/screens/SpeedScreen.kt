@@ -3,6 +3,7 @@ package com.example.ui.screens
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -44,6 +46,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.data.SpeedTestDataMode
 import com.example.data.SpeedTestPhase
 import com.example.data.TunnelMetrics
 import com.example.data.TunnelStatus
@@ -60,6 +63,7 @@ import java.util.Locale
 @Composable
 fun SpeedScreen(
     state: DashboardUiState,
+    onSelectDataMode: (SpeedTestDataMode) -> Unit = {},
     onRunSpeedTest: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -154,7 +158,58 @@ fun SpeedScreen(
                 )
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Eco (~4 MB) vs Full (~22 MB) bundle budget selector
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                SpeedTestDataMode.entries.forEach { mode ->
+                    val selected = state.settings.speedTestDataMode == mode
+                    val modeColor = if (mode == SpeedTestDataMode.ECO) SignalEmerald else SignalAmber
+                    Surface(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 52.dp)
+                            .clickable(enabled = !isTesting) { onSelectDataMode(mode) }
+                            .testTag("speed_mode_${mode.name.lowercase()}"),
+                        shape = MaterialTheme.shapes.small,
+                        color = if (selected) modeColor.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(
+                            1.dp,
+                            if (selected) modeColor else MaterialTheme.colorScheme.outlineVariant,
+                        ),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text(
+                                text = mode.label,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (selected) modeColor else MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = if (mode == SpeedTestDataMode.ECO) "Saves ~80% bundle" else "Wi-Fi max benchmark",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (speed.bytesUsed > 0L || speed.sessionBytesUsed > 0L) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "This test: ${Formatters.formatBytes(speed.bytesUsed)} • Total tests session: ${Formatters.formatBytes(speed.sessionBytesUsed)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (state.settings.speedTestDataMode == SpeedTestDataMode.ECO) SignalEmerald else SignalAmber,
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
 
             // Primary Run Button
             Button(
@@ -177,7 +232,11 @@ fun SpeedScreen(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = if (isTesting) "Running Speed Test..." else "Run Speed Test",
+                    text = if (isTesting) {
+                        "Testing (${Formatters.formatBytes(speed.bytesUsed)})..."
+                    } else {
+                        "Run Speed Test (${state.settings.speedTestDataMode.badge})"
+                    },
                     style = MaterialTheme.typography.titleSmall,
                 )
             }
@@ -374,12 +433,12 @@ fun SpeedScreen(
                         ) {
                             Column {
                                 Text(
-                                    text = "${if (rec.viaVpn) "VPN • ${rec.regionLabel}" else "Direct"}  ${Formatters.formatTime(rec.timestampMs)}",
+                                    text = "${if (rec.viaVpn) "VPN • ${rec.regionLabel}" else "Direct"} (${rec.dataModeLabel})  ${Formatters.formatTime(rec.timestampMs)}",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = if (rec.viaVpn) PulseCyan else MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                                 Text(
-                                    text = "${rec.exitIp}  •  Ping ${String.format(Locale.US, "%.0f", rec.pingMs)}ms",
+                                    text = "${rec.exitIp}  •  Ping ${String.format(Locale.US, "%.0f", rec.pingMs)}ms  •  ${Formatters.formatBytes(rec.bytesUsed)}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )

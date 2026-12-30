@@ -6,6 +6,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.PulseVpnApp
 import com.example.data.AirNodeResult
+import com.example.data.ByeDpiStrategy
 import com.example.data.DnsProvider
 import com.example.data.GameCatalog
 import com.example.data.GameProfile
@@ -16,15 +17,18 @@ import com.example.data.ProtocolMode
 import com.example.data.RegionSummary
 import com.example.data.ServerNode
 import com.example.data.SpeedProfile
+import com.example.data.SpeedTestDataMode
 import com.example.data.SpeedTestState
 import com.example.data.SplitTunnelMode
 import com.example.data.TunnelLogEntry
 import com.example.data.TunnelMetrics
 import com.example.data.TunnelStatus
 import com.example.data.VpnSettings
+import com.example.data.WarpTransport
 import com.example.vpn.PulseVpnService
 import com.example.vpn.RootTunnelTools
 import com.example.vpn.TunnelStateHolder
+import com.example.vpn.UsqueBridge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -148,6 +152,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         viewModelScope.launch {
             settingsRepo.ensureBestDefaultsOnce()
+            val current = settingsRepo.currentSettings()
+            speedTestEngine.setDataMode(current.speedTestDataMode)
             serverRepo.ensureLoaded()
             gamesList.value = GameCatalog.detectInstalled(getApplication())
             rootCheckState.value = withContext(Dispatchers.IO) {
@@ -288,9 +294,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setSpeedTestDataMode(mode: SpeedTestDataMode) {
+        speedTestEngine.setDataMode(mode)
+        viewModelScope.launch {
+            settingsRepo.setSpeedTestDataMode(mode)
+        }
+    }
+
     fun runSpeedTest() {
         viewModelScope.launch {
-            speedTestEngine.runSpeedTest()
+            val mode = settingsRepo.currentSettings().speedTestDataMode
+            speedTestEngine.setDataMode(mode)
+            speedTestEngine.runSpeedTest(mode)
         }
     }
 
@@ -313,6 +328,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             settingsRepo.setProtocolMode(mode)
             restartVpnIfActive()
+        }
+    }
+
+    fun setWarpTransport(transport: WarpTransport) {
+        viewModelScope.launch {
+            settingsRepo.setWarpTransport(transport)
+            if (settingsRepo.currentSettings().protocolMode == ProtocolMode.WARP_MASQUE) {
+                restartVpnIfActive()
+            }
+        }
+    }
+
+    fun setByeDpiStrategy(strategy: ByeDpiStrategy) {
+        viewModelScope.launch {
+            settingsRepo.setByeDpiStrategy(strategy)
+            if (settingsRepo.currentSettings().protocolMode == ProtocolMode.BYEDPI_DESYNC) {
+                restartVpnIfActive()
+            }
+        }
+    }
+
+    fun setSmartMultiHopEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepo.setSmartMultiHopEnabled(enabled)
+            restartVpnIfActive()
+        }
+    }
+
+    fun setRelayExitRegion(region: String) {
+        viewModelScope.launch {
+            settingsRepo.setRelayExitRegion(region)
+            if (settingsRepo.currentSettings().smartMultiHopEnabled) {
+                restartVpnIfActive()
+            }
+        }
+    }
+
+    fun resetWarpRegistration() {
+        viewModelScope.launch(Dispatchers.IO) {
+            UsqueBridge.clearSavedConfig(getApplication())
+            TunnelStateHolder.addLog("WARP", "Cleared saved WARP key — will re-register on next connect")
         }
     }
 
@@ -440,6 +496,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setSshBannerSplitEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepo.setSshBannerSplitEnabled(enabled)
+            TunnelStateHolder.addLog(
+                "DPI",
+                if (enabled) "ByeDPI 4-byte SSH Banner Split ON" else "SSH Banner Split OFF",
+            )
+            restartVpnIfActive()
+        }
+    }
+
+    fun setNativeCTunnelEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepo.setNativeCTunnelEnabled(enabled)
+            TunnelStateHolder.addLog(
+                "HEV",
+                if (enabled) "Native C TUN Core (hev-socks5-tunnel v2.21) ON" else "Kotlin Userspace TUN Bridge selected",
+            )
+            restartVpnIfActive()
+        }
+    }
+
+    fun setDynamicPoolScalingEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepo.setDynamicPoolScalingEnabled(enabled)
+            TunnelStateHolder.addLog(
+                "SCALE",
+                if (enabled) "Dynamic Load Pool Scaling ON (2x <-> 4x)" else "Dynamic Load Pool Scaling OFF",
+            )
+            restartVpnIfActive()
+        }
+    }
+
+    fun setDataSaverEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepo.setDataSaverEnabled(enabled)
+            val nextSpeedMode = if (enabled) SpeedTestDataMode.ECO else SpeedTestDataMode.FULL
+            if (enabled) {
+                settingsRepo.setSpeedTestDataMode(SpeedTestDataMode.ECO)
+                speedTestEngine.setDataMode(SpeedTestDataMode.ECO)
+            }
+            TunnelStateHolder.addLog(
+                "DATA",
+                if (enabled) "Bundle Data Saver ON (VPN marked metered, Eco ~4 MB SpeedTest)" else "Bundle Data Saver OFF (${nextSpeedMode.name})",
+            )
+            restartVpnIfActive()
+        }
+    }
+
     fun setRootOptimizationEnabled(enabled: Boolean, onNotice: (String) -> Unit = {}) {
         viewModelScope.launch {
             settingsRepo.setRootOptimizationEnabled(enabled)
@@ -468,6 +573,72 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     TunnelStateHolder.addLog("ROOT", "Root Kernel TCP Mode OFF")
                 }
             }
+        }
+    }
+
+    fun setTcpQuickAckEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepo.setTcpQuickAckEnabled(enabled)
+            TunnelStateHolder.addLog(
+                "PING",
+                if (enabled) "TCP_QUICKACK + 8s UserTimeout + DSCP EF ON" else "TCP_QUICKACK Tuning OFF",
+            )
+            restartVpnIfActive()
+        }
+    }
+
+    fun setLowLatencyWifiLockEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepo.setLowLatencyWifiLockEnabled(enabled)
+            TunnelStateHolder.addLog(
+                "WIFI",
+                if (enabled) "Wi-Fi Low-Latency Lock ON (stops DTIM sleep ping spikes)" else "Wi-Fi Low-Latency Lock OFF",
+            )
+            restartVpnIfActive()
+        }
+    }
+
+    fun setParallelStartRaceEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepo.setParallelStartRaceEnabled(enabled)
+            TunnelStateHolder.addLog(
+                "RACE",
+                if (enabled) "Happy Eyeballs 2-Node Parallel Connect Race ON" else "Parallel Connect Race OFF",
+            )
+            restartVpnIfActive()
+        }
+    }
+
+    fun setKcptunEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepo.setKcptunEnabled(enabled)
+            val s = settingsRepo.currentSettings()
+            val extraPct = com.example.vpn.KcptunBridge.estimateFecOverheadPercent(s.kcptunDataShards, s.kcptunParityShards)
+            TunnelStateHolder.addLog(
+                "KCP",
+                if (enabled) "xtaci/kcptun Bridge ON (+$extraPct% FEC data cost, server=${s.kcptunServerHost.ifBlank { "not set" }})" else "xtaci/kcptun Bridge OFF",
+            )
+            restartVpnIfActive()
+        }
+    }
+
+    fun saveKcptunConfig(
+        serverHost: String,
+        serverPort: Int,
+        key: String,
+        mode: String,
+        crypt: String,
+        dataShards: Int,
+        parityShards: Int,
+    ) {
+        viewModelScope.launch {
+            settingsRepo.updateKcptunConfig(serverHost, serverPort, key, mode, crypt, dataShards, parityShards)
+            val extraPct = com.example.vpn.KcptunBridge.estimateFecOverheadPercent(dataShards, parityShards)
+            TunnelStateHolder.addLog(
+                "KCP",
+                "Saved KCP config: ${serverHost.trim().ifBlank { "<empty>" }}:$serverPort mode=$mode crypt=$crypt FEC=$dataShards:$parityShards (+$extraPct%)",
+            )
+            restartVpnIfActive()
         }
     }
 

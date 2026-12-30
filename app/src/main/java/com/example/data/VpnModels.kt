@@ -34,6 +34,35 @@ enum class ProtocolMode(
         badge = "6x",
         description = "Up to 6 parallel SSH tunnels with instant automatic failover",
     ),
+    WARP_MASQUE(
+        displayName = "WARP MASQUE (Lowest Ping)",
+        badge = "WARP",
+        description = "Cloudflare MASQUE H3/H2 via usque — ~1ms added ping, zero VPS (ARM64)",
+    ),
+    BYEDPI_DESYNC(
+        displayName = "ByeDPI Direct (Zero Overhead)",
+        badge = "DPI",
+        description = "Local TLS/HTTP DPI split via ciadpi — 0ms added ping, keeps your IP",
+    ),
+}
+
+enum class WarpTransport(
+    val displayName: String,
+    val badge: String,
+) {
+    AUTO("Auto (H3 → H2)", "AUTO"),
+    HTTP3("HTTP/3 QUIC", "H3"),
+    HTTP2("HTTP/2 TCP", "H2"),
+}
+
+enum class ByeDpiStrategy(
+    val displayName: String,
+    val flags: List<String>,
+) {
+    BALANCED("SNI + Record Split", listOf("-s1+s", "-r1+s")),
+    SNI_SPLIT("Disorder + SNI", listOf("-d1", "-s1+s")),
+    DISORDER_OOB("Disorder + OOB", listOf("-d1", "-o1")),
+    AUTO_DETECT("Auto Detect", listOf("-A", "torst,redirect,ssl_err,none", "-s1+s", "-r1+s")),
 }
 
 enum class SpeedProfile(
@@ -228,6 +257,38 @@ enum class GameTargetRegion(
     ASIA_SG("Asia SG", "🇸🇬", "SG", listOf("SG", "JP", "IN", "ID")),
 }
 
+enum class SpeedTestDataMode(
+    val label: String,
+    val badge: String,
+    val dlStreams: Int,
+    val dlBytesPerStream: Long,
+    val upStreams: Int,
+    val upBytesPerStream: Long,
+    val maxPhaseSeconds: Double,
+    val pingProbes: Int,
+) {
+    ECO(
+        label = "Eco (~4 MB)",
+        badge = "~4 MB",
+        dlStreams = 2,
+        dlBytesPerStream = 1_500_000L,
+        upStreams = 2,
+        upBytesPerStream = 500_000L,
+        maxPhaseSeconds = 3.5,
+        pingProbes = 4,
+    ),
+    FULL(
+        label = "Full (~22 MB)",
+        badge = "~22 MB",
+        dlStreams = 4,
+        dlBytesPerStream = 4_000_000L,
+        upStreams = 4,
+        upBytesPerStream = 1_500_000L,
+        maxPhaseSeconds = 9.0,
+        pingProbes = 6,
+    ),
+}
+
 data class VpnSettings(
     val selectedRegion: String = "", // empty = Fastest Auto (races all clean nodes; nearby EU wins naturally)
     val pinnedServerId: String = "", // empty = pool mode
@@ -249,7 +310,31 @@ data class VpnSettings(
     val autoReconnect: Boolean = true,
     val bufferbloatGuardEnabled: Boolean = true, // R-TCP-inspired client-side RTT-inflation pacing guard
     val hedgedConnectEnabled: Boolean = true, // OpenFlux/DarkTunnel-inspired dual-tunnel connect & DNS race
+    val sshBannerSplitEnabled: Boolean = true, // ByeDPI-style 4-byte SSH-2.0- handshake split
+    val nativeCTunnelEnabled: Boolean = true, // Native C lwIP/epoll core (hev-socks5-tunnel) when shields are off
+    val dynamicPoolScalingEnabled: Boolean = true, // Scales 2x -> 4x under heavy throughput, trims down when idle
+    val dataSaverEnabled: Boolean = true, // Marks VPN metered (stops Android background preloads) & saves duplicate DNS bytes
+    val speedTestDataMode: SpeedTestDataMode = SpeedTestDataMode.ECO, // Eco ~4 MB default vs Full ~22 MB
     val rootOptimizationEnabled: Boolean = false, // Optional kernel BBR/sysctl tuning (requires real root later)
+    // Gaming Ping Pro client-side optimizations (immediate, works on all SSH:22 nodes & Wi-Fi/4G+)
+    val tcpQuickAckEnabled: Boolean = true, // Linux TCP_QUICKACK + 8s TCP_USER_TIMEOUT + DSCP EF (0xB8)
+    val lowLatencyWifiLockEnabled: Boolean = true, // WifiManager.WIFI_MODE_FULL_LOW_LATENCY (stops Wi-Fi DTIM sleep spikes)
+    val parallelStartRaceEnabled: Boolean = true, // RFC 8305 Happy Eyeballs parallel 2-node initial dial race
+    // Optional xtaci/kcptun (KCP over UDP + Reed-Solomon FEC) bridge — requires KCP-capable VPS/server & costs +20-40% MB
+    val kcptunEnabled: Boolean = false,
+    val kcptunServerHost: String = "",
+    val kcptunServerPort: Int = 29900,
+    val kcptunKey: String = "nasme",
+    val kcptunMode: String = "fast3",
+    val kcptunCrypt: String = "aes-128",
+    val kcptunDataShards: Int = 10,
+    val kcptunParityShards: Int = 3,
+    // Alternative high-speed engines (usque WARP MASQUE & ByeDPI local DPI split)
+    val warpTransport: WarpTransport = WarpTransport.AUTO,
+    val byeDpiStrategy: ByeDpiStrategy = ByeDpiStrategy.BALANCED,
+    // GearUP AIR-inspired 2-Hop SSH overlay relay (races Entry A -> Exit B vs direct 1-Hop Exit B)
+    val smartMultiHopEnabled: Boolean = false,
+    val relayExitRegion: String = "DE",
     // Optional privacy shields — ALL OFF by default per user choice
     val fullProtectionEnabled: Boolean = false,
     val stealthAdBlockerEnabled: Boolean = false,
@@ -267,6 +352,15 @@ data class VpnSettings(
             enableDnsCache &&
             bufferbloatGuardEnabled &&
             hedgedConnectEnabled &&
+            sshBannerSplitEnabled &&
+            nativeCTunnelEnabled &&
+            dynamicPoolScalingEnabled &&
+            dataSaverEnabled &&
+            tcpQuickAckEnabled &&
+            lowLatencyWifiLockEnabled &&
+            parallelStartRaceEnabled &&
+            !kcptunEnabled &&
+            !smartMultiHopEnabled &&
             !gameUdpDirectRelay &&
             onlyCleanEntries &&
             httpProxyAssist &&
@@ -313,6 +407,9 @@ data class TunnelMetrics(
     val screenCaptureAlert: Boolean = false,
     val connectedSinceMs: Long = 0L,
     val activeProtocolLabel: String = "",
+    val tunCoreLabel: String = "",
+    val kcptunActive: Boolean = false,
+    val wifiLockActive: Boolean = false,
     val serverRateLimitKnown: Boolean = false,
     val serverUpstreamLimitBps: Long = 0L,
     val serverDownstreamLimitBps: Long = 0L,
@@ -348,6 +445,8 @@ data class SpeedTestRecord(
     val uploadMbps: Double,
     val exitIp: String,
     val colo: String,
+    val bytesUsed: Long = 0L,
+    val dataModeLabel: String = "Eco",
 )
 
 data class SpeedTestState(
@@ -362,6 +461,9 @@ data class SpeedTestState(
     val colo: String = "",
     val viaVpn: Boolean = false,
     val error: String = "",
+    val dataMode: SpeedTestDataMode = SpeedTestDataMode.ECO,
+    val bytesUsed: Long = 0L,
+    val sessionBytesUsed: Long = 0L,
     val curvePoints: List<Float> = emptyList(),
     val history: List<SpeedTestRecord> = emptyList(),
 )

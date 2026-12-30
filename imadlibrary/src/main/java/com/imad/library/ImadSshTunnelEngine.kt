@@ -28,6 +28,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -37,7 +38,9 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * Full-featured standalone Imadlibrary SSH tunnel engine providing:
  *  - Multi-tunnel load balancing (1x..8x parallel SSH sessions + round-robin channel spread)
- *  - Automatic channel & pool failover across clean SSH:22 nodes
+ *  - Automatic channel & pool failover + dead/auth-fail node quarantine
+ *  - ByeDPI-style 4-byte SSH-2.0- banner split for DPI resilience
+ *  - Dynamic load-based pool scaling (2x idle -> up to 4x..6x under load)
  *  - 2 MB SSH channel window + 2 MB socket buffers + TCP_NODELAY
  *  - Localhost HTTP/HTTPS CONNECT Fast-Path Proxy (for Chrome & OkHttp)
  *  - Localhost SOCKS5 fallback (for TUN TCP/UDP/DNS traffic)
@@ -48,6 +51,15 @@ class ImadSshTunnelEngine(
     private val enableHttpProxy: Boolean = true,
     private val enableBufferbloatGuard: Boolean = true,
     private val enableHedgedConnect: Boolean = true,
+    private val enableSshBannerSplit: Boolean = true,
+    private val enableTcpQuickAck: Boolean = true,
+    private val enableParallelStartRace: Boolean = true,
+    private val dscpTos: Int = ImadSocketTuner.DSCP_CS0,
+    private val overrideDialHost: String = "",
+    private val overrideDialPort: Int = 0,
+    private val enableSmartMultiHop: Boolean = false,
+    private val relayExitRegion: String = "",
+    private val onRouteLabelChanged: (String) -> Unit = {},
     private val onSocksPortReady: (Int) -> Unit = {},
     private val onHttpPortReady: (Int) -> Unit = {},
     private val onConnectedNode: (ImadServerEntry, Long) -> Unit = { _, _ -> },
@@ -61,6 +73,12 @@ class ImadSshTunnelEngine(
         val node: ImadServerEntry,
         val session: Session,
         val smoothedRttMs: AtomicLong,
+        val sshSocket: Socket? = null,
+        val relaySession: Session? = null,
+        val relayLocalPort: Int = 0,
+        val entryRegion: String = "",
+        val entryIp: String = "",
+        val lastQuickAckPulseMs: AtomicLong = AtomicLong(0L),
         val baselineRttMs: AtomicLong = AtomicLong(smoothedRttMs.get()),
         val activeSlotChannels: AtomicInteger = AtomicInteger(0),
         val consecutiveFailures: AtomicInteger = AtomicInteger(0),
@@ -78,6 +96,7 @@ class ImadSshTunnelEngine(
     private val pendingSentBytes = AtomicLong(0L)
     private val pendingRecvBytes = AtomicLong(0L)
     private val activePool = CopyOnWriteArrayList<PoolSlot>()
+    private val inFlightDialIps = ConcurrentHashMap.newKeySet<String>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val relayExecutor = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "ImadRelay").apply { isDaemon = true }
@@ -107,7 +126,8 @@ class ImadSshTunnelEngine(
         tunnelPoolSize: Int = 1,
     ) {
         if (!running.compareAndSet(false, true)) return
-        val effectivePoolSize = if (pinnedIp.isNotBlank()) 1 else tunnelPoolSize.coerceIn(1, 8)
+        val useAirMultiHop = enableSmartMultiHop && pinnedIp.isBlank() && overrideDialPort <= 0
+        val effectivePoolSize = if (pinnedIp.isNotBlank() || useAirMultiHop) 1 else tunnelPoolSize.coerceIn(1, 8)
         desiredPoolSize = effectivePoolSize
 
         scope.launch {
@@ -133,7 +153,7 @@ class ImadSshTunnelEngine(
                     ImadServerStore.probeFastestServers(baseEntries, regionFilter = regionFilter)
                 }
 
-                val filtered = ordered.filter { entry ->
+                val filteredAll = ordered.filter { entry ->
                     val pinOk = pinnedIp.isBlank() || entry.ip == pinnedIp
                     val regOk = regionFilter.isBlank() || pinnedIp.isNotBlank() ||
                         entry.region.equals(regionFilter, ignoreCase = true)
@@ -146,6 +166,16 @@ class ImadSshTunnelEngine(
                     ),
                 )
 
+                val nonQuarantined = if (pinnedIp.isBlank()) {
+                    filteredAll.filterNot { isIpQuarantined(it.ip) }
+                } else {
+                    filteredAll
+                }
+                val filtered = if (nonQuarantined.isNotEmpty()) nonQuarantined else filteredAll
+                if (nonQuarantined.size < filteredAll.size && nonQuarantined.isNotEmpty()) {
+                    onLog("IMAD", "Skipped ${filteredAll.size - nonQuarantined.size} quarantined dead/auth-fail node(s)", false)
+                }
+
                 if (filtered.isEmpty()) {
                     throw IllegalStateException("No clean Imadlibrary server entries available")
                 }
@@ -156,28 +186,94 @@ class ImadSshTunnelEngine(
                 val errors = mutableListOf<String>()
                 val triedIps = HashSet<String>()
 
-                for (node in filtered.take(12)) {
-                    if (!running.get()) return@launch
-                    triedIps.add(node.ip)
-                    val t0 = System.nanoTime()
-                    try {
-                        onLog("IMAD", "Dialing ${node.region} ${node.ip}:${node.sshPort} (probe=${node.latencyMs}ms)...", false)
-                        val s = openAndHandshake(node)
-                        primaryHandshakeMs = (System.nanoTime() - t0) / 1_000_000L
-                        val seedRtt = node.latencyMs.takeIf { it > 0 }?.toLong() ?: 50L
-                        primarySlot = PoolSlot(node, s, AtomicLong(seedRtt))
-                        break
-                    } catch (e: Exception) {
-                        val msg = e.message ?: e.javaClass.simpleName
-                        errors.add("${node.region}/${node.ip}: $msg")
-                        onLog("IMAD", "Skip ${node.region} ${node.ip}: $msg", false)
+                if (useAirMultiHop) {
+                    val targetExit = relayExitRegion.ifBlank { "DE" }.uppercase()
+                    val allOpenClean = ordered.filter {
+                        it.sshOpen && it.sshPort > 0 && !isIpQuarantined(it.ip)
+                    }.ifEmpty {
+                        ordered.filter { it.sshOpen && it.sshPort > 0 }
+                    }.sortedWith(
+                        compareBy<ImadServerEntry>(
+                            { if (it.probed && it.online) 0 else 1 },
+                            { if (it.online) 0 else 1 },
+                            { if (it.latencyMs > 0) it.latencyMs else Int.MAX_VALUE },
+                        ),
+                    )
+                    val hopRes = connectAirSmartMultiHop(
+                        allOpenClean = allOpenClean,
+                        targetExitRegion = targetExit,
+                        errors = errors,
+                    )
+                    if (hopRes != null) {
+                        primarySlot = hopRes.first
+                        primaryHandshakeMs = hopRes.second
+                        triedIps.add(hopRes.first.node.ip)
+                        if (hopRes.first.entryIp.isNotBlank()) triedIps.add(hopRes.first.entryIp)
+                    }
+                }
+
+                val useHappyEyeballs = primarySlot == null &&
+                    enableParallelStartRace &&
+                    pinnedIp.isBlank() &&
+                    overrideDialPort <= 0 &&
+                    filtered.size >= 2
+
+                val remainingCandidates = if (useHappyEyeballs) {
+                    val raced = dialTopTwoHappyEyeballs(
+                        first = filtered[0],
+                        second = filtered[1],
+                        keepRunnerUp = effectivePoolSize > 1,
+                        errors = errors,
+                    )
+                    if (raced != null) {
+                        primarySlot = raced.first
+                        primaryHandshakeMs = raced.second
+                        triedIps.add(raced.first.node.ip)
+                    } else {
+                        triedIps.add(filtered[0].ip)
+                        triedIps.add(filtered[1].ip)
+                    }
+                    filtered.drop(2)
+                } else {
+                    filtered
+                }
+
+                if (primarySlot == null) {
+                    for (node in remainingCandidates.take(12)) {
+                        if (!running.get()) return@launch
+                        triedIps.add(node.ip)
+                        val t0 = System.nanoTime()
+                        try {
+                            val viaKcp = overrideDialHost.isNotBlank() && overrideDialPort > 0
+                            onLog(
+                                "IMAD",
+                                if (viaKcp) {
+                                    "Dialing ${node.region} via KCP 127.0.0.1:$overrideDialPort..."
+                                } else {
+                                    "Dialing ${node.region} ${node.ip}:${node.sshPort} (probe=${node.latencyMs}ms)..."
+                                },
+                                false,
+                            )
+                            val (s, sock, dialTcpRttMs) = openAndHandshake(node)
+                            primaryHandshakeMs = (System.nanoTime() - t0) / 1_000_000L
+                            val seedRtt = computeSeedRtt(node, dialTcpRttMs)
+                            primarySlot = PoolSlot(node, s, AtomicLong(seedRtt), sshSocket = sock)
+                            break
+                        } catch (e: Exception) {
+                            val msg = e.message ?: e.javaClass.simpleName
+                            quarantineIfBadNode(node.ip, msg)
+                            errors.add("${node.region}/${node.ip}: $msg")
+                            onLog("IMAD", "Skip ${node.region} ${node.ip}: $msg", false)
+                        }
                     }
                 }
 
                 val firstSlot = primarySlot
                     ?: throw IllegalStateException("Imadlibrary failed on candidates: ${errors.take(3).joinToString("; ")}")
 
-                activePool.add(firstSlot)
+                if (activePool.none { it.node.ip == firstSlot.node.ip }) {
+                    activePool.add(firstSlot)
+                }
                 firstChannelLogged.set(false)
 
                 val socksSs = ServerSocket(0, 128, InetAddress.getByName("127.0.0.1"))
@@ -195,7 +291,7 @@ class ImadSshTunnelEngine(
                 val fastPathLabel = if (httpSs != null) "HTTP :${httpSs.localPort}" else "SOCKS-only"
                 onLog(
                     "IMAD",
-                    "Connected ${firstSlot.node.region} ${firstSlot.node.ip}:${firstSlot.node.sshPort} in ${primaryHandshakeMs}ms • $banner • 2MB win • ${effectivePoolSize}x pool • $fastPathLabel",
+                    "Connected ${firstSlot.node.region} ${firstSlot.node.ip}:${firstSlot.node.sshPort} in ${primaryHandshakeMs}ms (rtt=${firstSlot.smoothedRttMs.get()}ms) • $banner • 2MB win • ${effectivePoolSize}x pool • $fastPathLabel",
                     false,
                 )
                 onConnectedNode(firstSlot.node, primaryHandshakeMs)
@@ -273,22 +369,23 @@ class ImadSshTunnelEngine(
                     evictSlots(dead, reason = "degraded/dead")
                 }
                 val currentIps = activePool.map { it.node.ip }.toHashSet()
-                val backups = candidatePool.filter { it.ip !in currentIps }
+                val backups = candidatePool.filter { it.ip !in currentIps && !isIpQuarantined(it.ip) }
                 var tried = 0
                 for (node in backups) {
                     if (!running.get() || activePool.size >= desiredPoolSize || tried >= MAX_FAILOVER_ATTEMPTS) break
                     tried++
                     try {
-                        val s = openAndHandshake(node)
+                        val (s, sock, dialTcpRttMs) = openAndHandshake(node)
                         if (!running.get()) {
                             s.disconnect()
                             break
                         }
-                        val seedRtt = node.latencyMs.takeIf { it > 0 }?.toLong() ?: 50L
-                        activePool.add(PoolSlot(node, s, AtomicLong(seedRtt)))
+                        val seedRtt = computeSeedRtt(node, dialTcpRttMs)
+                        activePool.add(PoolSlot(node, s, AtomicLong(seedRtt), sshSocket = sock))
                         onActiveTunnelCountChanged(activePool.size)
-                        onLog("IMAD", "Failover added ${node.region} ${node.ip} (pool ${activePool.size}/$desiredPoolSize)", false)
-                    } catch (_: Exception) {
+                        onLog("IMAD", "Failover added ${node.region} ${node.ip} (pool ${activePool.size}/$desiredPoolSize, rtt=${seedRtt}ms)", false)
+                    } catch (e: Exception) {
+                        quarantineIfBadNode(node.ip, e.message.orEmpty())
                     }
                 }
                 if (activePool.isEmpty() && running.getAndSet(false)) {
@@ -300,6 +397,46 @@ class ImadSshTunnelEngine(
         }
     }
 
+    /**
+     * Dynamically adjusts target tunnel pool size based on live traffic load:
+     * expands under heavy downloads/concurrent flows and trims idle surplus slots gracefully.
+     */
+    fun scalePoolTo(newTarget: Int) {
+        if (!running.get()) return
+        val clamped = newTarget.coerceIn(1, 6)
+        val prev = desiredPoolSize
+        if (clamped == prev) return
+        desiredPoolSize = clamped
+        if (clamped > prev && activePool.size < clamped) {
+            val existingIps = activePool.map { it.node.ip }.toHashSet()
+            onLog("SCALE", "Load spike detected — scaling pool ${prev}x -> ${clamped}x", false)
+            launchPoolWorkers(excludeIps = existingIps)
+        } else if (clamped < prev && activePool.size > clamped) {
+            scope.launch {
+                val excess = activePool.size - clamped
+                if (excess <= 0) return@launch
+                val idleSurplus = activePool
+                    .drop(clamped)
+                    .filter { it.activeSlotChannels.get() == 0 }
+                    .take(excess)
+                if (idleSurplus.isNotEmpty()) {
+                    evictSlots(idleSurplus, reason = "idle scale-down ${prev}x->${clamped}x")
+                }
+            }
+        }
+    }
+
+    private fun disconnectSlot(slot: PoolSlot) {
+        runCatching { slot.session.disconnect() }
+        val rs = slot.relaySession
+        if (rs != null) {
+            if (slot.relayLocalPort > 0) {
+                runCatching { rs.delPortForwardingL("127.0.0.1", slot.relayLocalPort) }
+            }
+            runCatching { rs.disconnect() }
+        }
+    }
+
     private fun evictSlots(slots: List<PoolSlot>, reason: String) {
         if (slots.isEmpty()) return
         val removedAny = activePool.removeAll(slots.toSet())
@@ -307,7 +444,7 @@ class ImadSshTunnelEngine(
             onActiveTunnelCountChanged(activePool.size)
             slots.forEach { slot ->
                 onLog("IMAD", "Evicted ${slot.node.region} ${slot.node.ip} ($reason)", false)
-                runCatching { slot.session.disconnect() }
+                disconnectSlot(slot)
             }
         }
     }
@@ -320,12 +457,14 @@ class ImadSshTunnelEngine(
                 val now = System.currentTimeMillis()
                 val bad = ArrayList<PoolSlot>()
                 for (slot in activePool) {
-                    if (!slot.session.isConnected || slot.consecutiveFailures.get() >= MAX_SLOT_FAILURES) {
+                    val relayDead = slot.relaySession != null && !slot.relaySession.isConnected
+                    if (!slot.session.isConnected || relayDead || slot.consecutiveFailures.get() >= MAX_SLOT_FAILURES) {
                         bad.add(slot)
                         continue
                     }
                     if (now - slot.lastActivityMs.get() >= IDLE_KEEPALIVE_MS) {
                         val ok = runCatching {
+                            slot.relaySession?.sendKeepAliveMsg()
                             slot.session.sendKeepAliveMsg()
                             true
                         }.getOrDefault(false)
@@ -347,26 +486,46 @@ class ImadSshTunnelEngine(
     }
 
     private fun launchPoolWorkers(excludeIps: Set<String>) {
-        val extrasNeeded = desiredPoolSize - activePool.size
-        if (extrasNeeded <= 0) return
-        val backups = candidatePool.filter { it.ip !in excludeIps }
-        if (backups.isEmpty()) return
+        if (desiredPoolSize - activePool.size <= 0) return
 
         scope.launch {
+            // Wait briefly if Happy Eyeballs #2 fastest server handshake is already in flight
+            // so we keep the actual #1 and #2 fastest nodes instead of dialing #3+.
+            var waitedMs = 0L
+            while (running.get() && activePool.size < desiredPoolSize && inFlightDialIps.isNotEmpty() && waitedMs < 2500L) {
+                delay(50L)
+                waitedMs += 50L
+            }
+            if (!running.get() || activePool.size >= desiredPoolSize) return@launch
+
+            val activeIps = activePool.map { it.node.ip }.toHashSet()
+            val backups = candidatePool.filter {
+                it.ip !in excludeIps &&
+                    it.ip !in activeIps &&
+                    it.ip !in inFlightDialIps &&
+                    !isIpQuarantined(it.ip)
+            }
+            if (backups.isEmpty()) return@launch
+
             var idx = 0
             while (running.get() && activePool.size < desiredPoolSize && idx < backups.size && idx < desiredPoolSize * 3) {
                 val node = backups[idx++]
+                if (activePool.any { it.node.ip == node.ip } || !inFlightDialIps.add(node.ip)) continue
                 try {
-                    val s = openAndHandshake(node)
-                    if (!running.get()) {
-                        s.disconnect()
-                        break
+                    val (s, sock, dialTcpRttMs) = openAndHandshake(node)
+                    if (!running.get() || activePool.size >= desiredPoolSize || activePool.any { it.node.ip == node.ip }) {
+                        runCatching { s.disconnect() }
+                        if (!running.get()) break
+                        continue
                     }
-                    val seedRtt = node.latencyMs.takeIf { it > 0 }?.toLong() ?: 50L
-                    activePool.add(PoolSlot(node, s, AtomicLong(seedRtt)))
+                    val seedRtt = computeSeedRtt(node, dialTcpRttMs)
+                    activePool.add(PoolSlot(node, s, AtomicLong(seedRtt), sshSocket = sock))
                     onActiveTunnelCountChanged(activePool.size)
-                    onLog("IMAD", "Pool expanded: ${node.region} ${node.ip} (${activePool.size}/$desiredPoolSize active, probe=${seedRtt}ms)", false)
-                } catch (_: Exception) {
+                    onLog("IMAD", "Pool expanded: ${node.region} ${node.ip} (${activePool.size}/$desiredPoolSize active, rtt=${seedRtt}ms)", false)
+                } catch (e: Exception) {
+                    quarantineIfBadNode(node.ip, e.message.orEmpty())
+                } finally {
+                    inFlightDialIps.remove(node.ip)
                 }
             }
         }
@@ -381,7 +540,7 @@ class ImadSshTunnelEngine(
         runCatching { httpServerSocket?.close() }
         httpServerSocket = null
         listeningHttpPort = 0
-        activePool.forEach { slot -> runCatching { slot.session.disconnect() } }
+        activePool.forEach { slot -> disconnectSlot(slot) }
         activePool.clear()
         relayExecutor.shutdownNow()
         scope.cancel()
@@ -404,9 +563,267 @@ class ImadSshTunnelEngine(
         }
     }
 
-    private fun openAndHandshake(node: ImadServerEntry): Session {
+    private fun computeSeedRtt(node: ImadServerEntry, dialTcpRttMs: Long): Long {
+        val probed = node.latencyMs.takeIf { it > 0 }?.toLong() ?: 0L
+        return when {
+            probed > 0L && dialTcpRttMs > 0L -> (probed + dialTcpRttMs) / 2L
+            dialTcpRttMs > 0L -> dialTcpRttMs
+            probed > 0L -> probed
+            else -> 50L
+        }
+    }
+
+    private fun dialTopTwoHappyEyeballs(
+        first: ImadServerEntry,
+        second: ImadServerEntry,
+        keepRunnerUp: Boolean,
+        errors: MutableList<String>,
+    ): Pair<PoolSlot, Long>? {
+        val winner = java.util.concurrent.atomic.AtomicReference<Pair<PoolSlot, Long>?>(null)
+        val firstWon = java.util.concurrent.CountDownLatch(1)
+        val allDone = java.util.concurrent.CountDownLatch(2)
+
+        fun attempt(node: ImadServerEntry) {
+            if (!inFlightDialIps.add(node.ip)) {
+                allDone.countDown()
+                return
+            }
+            val t0 = System.nanoTime()
+            try {
+                if (!running.get()) return
+                if (!keepRunnerUp && winner.get() != null) return
+                val (s, sock, dialTcpRttMs) = openAndHandshake(node)
+                val ms = (System.nanoTime() - t0) / 1_000_000L
+                val seedRtt = computeSeedRtt(node, dialTcpRttMs)
+                val slot = PoolSlot(node, s, AtomicLong(seedRtt), sshSocket = sock)
+                if (running.get() && winner.compareAndSet(null, slot to ms)) {
+                    firstWon.countDown()
+                    onLog("RACE", "Happy Eyeballs won by ${node.region} ${node.ip} in ${ms}ms (rtt=${seedRtt}ms)", false)
+                } else if (keepRunnerUp && running.get() && activePool.size < desiredPoolSize && activePool.none { it.node.ip == node.ip }) {
+                    activePool.add(slot)
+                    onActiveTunnelCountChanged(activePool.size)
+                    onLog("IMAD", "Pool runner-up kept: ${node.region} ${node.ip} (${activePool.size}/$desiredPoolSize active, rtt=${seedRtt}ms)", false)
+                } else {
+                    runCatching { s.disconnect() }
+                }
+            } catch (e: Exception) {
+                val msg = e.message ?: e.javaClass.simpleName
+                quarantineIfBadNode(node.ip, msg)
+                synchronized(errors) { errors.add("${node.region}/${node.ip}: $msg") }
+            } finally {
+                inFlightDialIps.remove(node.ip)
+                allDone.countDown()
+            }
+        }
+
+        onLog("IMAD", "Happy Eyeballs racing ${first.region} ${first.ip} vs ${second.region} ${second.ip}...", false)
+        relayExecutor.execute { attempt(first) }
+        val wonEarly = firstWon.await(HAPPY_EYEBALLS_STAGGER_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+        if (!wonEarly && winner.get() == null && running.get()) {
+            relayExecutor.execute { attempt(second) }
+        } else {
+            allDone.countDown()
+        }
+        val deadline = System.currentTimeMillis() + CONNECT_TIMEOUT_MS + 500L
+        while (winner.get() == null && running.get() && allDone.count > 0L) {
+            val rem = deadline - System.currentTimeMillis()
+            if (rem <= 0L) break
+            firstWon.await(minOf(rem, 100L), java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
+        return winner.get()
+    }
+
+    /**
+     * GearUP AIR-inspired real 1-Hop vs 2-Hop SSH relay race:
+     *   1) Connects Entry Node A (lowest RTT from user's ISP, any region).
+     *   2) Connects Exit Node B directly (1-Hop to target game region) and measures warm RTT.
+     *   3) Chains Session B2 through Entry A (`direct-tcpip` -> B:22) and measures 2-Hop warm RTT.
+     *   4) Honestly keeps whichever path measured LOWER real RTT — never forces a slower detour.
+     */
+    private fun connectAirSmartMultiHop(
+        allOpenClean: List<ImadServerEntry>,
+        targetExitRegion: String,
+        errors: MutableList<String>,
+    ): Pair<PoolSlot, Long>? {
+        val t0 = System.nanoTime()
+        val exitCandidates = allOpenClean.filter {
+            it.region.equals(targetExitRegion, ignoreCase = true)
+        }.take(6)
+        if (exitCandidates.isEmpty()) {
+            onLog("AIR", "No online exit nodes found for region $targetExitRegion — using direct auto node", false)
+            return null
+        }
+
+        // Prefer an Entry A in a DIFFERENT region from Exit B so we genuinely test a distinct ISP peering path.
+        val entryPool = allOpenClean.filter {
+            !it.region.equals(targetExitRegion, ignoreCase = true)
+        }.ifEmpty { allOpenClean }.take(6)
+
+        var entryNode: ImadServerEntry? = null
+        var entrySession: Session? = null
+        for (cand in entryPool) {
+            if (!running.get()) return null
+            try {
+                val (s, _, _) = openAndHandshake(cand)
+                entryNode = cand
+                entrySession = s
+                onLog("AIR", "Entry Relay A ready: ${cand.region} ${cand.ip}", false)
+                break
+            } catch (e: Exception) {
+                quarantineIfBadNode(cand.ip, e.message.orEmpty())
+                errors.add("A/${cand.region}/${cand.ip}: ${e.message}")
+            }
+        }
+
+        var exitNode: ImadServerEntry? = null
+        var oneHopSession: Session? = null
+        var oneHopSock: Socket? = null
+        var oneHopDialRtt = 0L
+        for (cand in exitCandidates) {
+            if (!running.get()) {
+                runCatching { entrySession?.disconnect() }
+                return null
+            }
+            if (cand.ip == entryNode?.ip) continue
+            try {
+                val (s, sock, dialRtt) = openAndHandshake(cand)
+                exitNode = cand
+                oneHopSession = s
+                oneHopSock = sock
+                oneHopDialRtt = dialRtt
+                break
+            } catch (e: Exception) {
+                quarantineIfBadNode(cand.ip, e.message.orEmpty())
+                errors.add("B/${cand.region}/${cand.ip}: ${e.message}")
+            }
+        }
+
+        if (exitNode == null || oneHopSession == null) {
+            // Exit region unreachable directly — try falling back via Entry A alone
+            val eNode = entryNode
+            val eSess = entrySession
+            if (eNode != null && eSess != null) {
+                onRouteLabelChanged("${eNode.region} (1-Hop)")
+                val elapsed = (System.nanoTime() - t0) / 1_000_000L
+                return PoolSlot(eNode, eSess, AtomicLong(eNode.latencyMs.toLong().coerceAtLeast(15L))) to elapsed
+            }
+            return null
+        }
+
+        val oneHopRttMs = probeSessionWarmRttMs(oneHopSession)
+        if (entryNode == null || entrySession == null) {
+            val elapsed = (System.nanoTime() - t0) / 1_000_000L
+            val rtt = if (oneHopRttMs > 0L) oneHopRttMs else computeSeedRtt(exitNode, oneHopDialRtt)
+            onRouteLabelChanged("${exitNode.region} (1-Hop)")
+            onLog("AIR", "Entry relay unavailable — using 1-Hop ${exitNode.region} (${rtt}ms)", false)
+            return PoolSlot(exitNode, oneHopSession, AtomicLong(rtt), sshSocket = oneHopSock) to elapsed
+        }
+
+        // Now chain 2-Hop: Entry A -> direct-tcpip -> Exit B:sshPort
+        onLog("AIR", "Racing 1-Hop ${exitNode.region} (${if (oneHopRttMs > 0) "${oneHopRttMs}ms" else "n/a"}) vs 2-Hop ${entryNode.region} → ${exitNode.region}...", false)
+        var relayLocalPort = 0
+        var twoHopSession: Session? = null
+        var twoHopSock: Socket? = null
+        var twoHopRttMs = -1L
+        try {
+            relayLocalPort = entrySession.setPortForwardingL("127.0.0.1", 0, exitNode.ip, exitNode.sshPort)
+            val (sB2, sockB2, _) = openAndHandshake(
+                node = exitNode,
+                customDialHost = "127.0.0.1",
+                customDialPort = relayLocalPort,
+            )
+            twoHopSession = sB2
+            twoHopSock = sockB2
+            twoHopRttMs = probeSessionWarmRttMs(sB2)
+        } catch (e: Exception) {
+            onLog("AIR", "2-Hop ${entryNode.region} → ${exitNode.region} unavailable: ${e.message}", false)
+            runCatching { twoHopSession?.disconnect() }
+            twoHopSession = null
+            if (relayLocalPort > 0) {
+                runCatching { entrySession.delPortForwardingL("127.0.0.1", relayLocalPort) }
+                relayLocalPort = 0
+            }
+        }
+
+        val elapsed = (System.nanoTime() - t0) / 1_000_000L
+        val pickTwoHop = decideMultiHopWinner(oneHopRttMs, twoHopRttMs) && twoHopSession != null
+        return if (pickTwoHop) {
+            runCatching { oneHopSession.disconnect() }
+            val diff = if (oneHopRttMs > 0L && twoHopRttMs > 0L) oneHopRttMs - twoHopRttMs else 0L
+            onRouteLabelChanged("${entryNode.region} → ${exitNode.region}")
+            onLog(
+                "AIR",
+                "2-Hop WON: ${twoHopRttMs}ms vs 1-Hop ${oneHopRttMs}ms (${if (diff > 0) "-${diff}ms faster!" else "primary"}) via ${entryNode.region} → ${exitNode.region}",
+                false,
+            )
+            PoolSlot(
+                node = exitNode,
+                session = twoHopSession,
+                smoothedRttMs = AtomicLong(twoHopRttMs.coerceAtLeast(15L)),
+                sshSocket = twoHopSock,
+                relaySession = entrySession,
+                relayLocalPort = relayLocalPort,
+                entryRegion = entryNode.region,
+                entryIp = entryNode.ip,
+            ) to elapsed
+        } else {
+            runCatching { twoHopSession?.disconnect() }
+            if (relayLocalPort > 0) {
+                runCatching { entrySession.delPortForwardingL("127.0.0.1", relayLocalPort) }
+            }
+            runCatching { entrySession.disconnect() }
+            val bestOneRtt = if (oneHopRttMs > 0L) oneHopRttMs else computeSeedRtt(exitNode, oneHopDialRtt)
+            onRouteLabelChanged("${exitNode.region} (1-Hop)")
+            onLog(
+                "AIR",
+                "AIR kept 1-Hop ${exitNode.region}: ${bestOneRtt}ms vs 2-Hop ${if (twoHopRttMs > 0) "${twoHopRttMs}ms" else "failed"} (direct route faster)",
+                false,
+            )
+            PoolSlot(exitNode, oneHopSession, AtomicLong(bestOneRtt), sshSocket = oneHopSock) to elapsed
+        }
+    }
+
+    private fun probeSessionWarmRttMs(session: Session): Long {
+        val samples = mutableListOf<Long>()
+        val probeReq = "HEAD /cdn-cgi/trace HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n"
+            .toByteArray(StandardCharsets.US_ASCII)
+        repeat(2) {
+            var ch: ChannelDirectTCPIP? = null
+            try {
+                val opened = session.openChannel("direct-tcpip") as ChannelDirectTCPIP
+                ch = opened
+                opened.setHost("1.1.1.1")
+                opened.setPort(80)
+                opened.setOrgIPAddress("127.0.0.1")
+                opened.setOrgPort(12345)
+                val ins = opened.inputStream
+                val outs = opened.outputStream
+                val t0 = System.nanoTime()
+                opened.connect(3_500)
+                outs.write(probeReq)
+                outs.flush()
+                val buf = ByteArray(128)
+                val n = ins.read(buf)
+                val ms = (System.nanoTime() - t0) / 1_000_000L
+                if (n > 0 && ms > 0L) samples.add(ms)
+            } catch (_: Exception) {
+                // Ignore failed RTT probe sample
+            } finally {
+                runCatching { ch?.disconnect() }
+            }
+        }
+        return samples.minOrNull() ?: -1L
+    }
+
+    private fun openAndHandshake(
+        node: ImadServerEntry,
+        customDialHost: String? = null,
+        customDialPort: Int = 0,
+    ): Triple<Session, Socket?, Long> {
         val jsch = JSch()
         val s = jsch.getSession(node.sshUsername, node.ip, node.sshPort)
+        val createdSockRef = java.util.concurrent.atomic.AtomicReference<Socket?>(null)
+        val tcpRttRef = AtomicLong(0L)
 
         val expectedHostKeyBytes = runCatching {
             if (node.sshHostKey.isNotBlank()) Base64.decode(node.sshHostKey, Base64.DEFAULT) else null
@@ -426,21 +843,53 @@ class ImadSshTunnelEngine(
         s.setConfig("compression.c2s", "none")
         s.setDaemonThread(true)
 
+        val customDialHostValid = customDialHost?.takeIf { it.isNotBlank() && customDialPort > 0 }
+        val useCustomDial = customDialHostValid != null
+        val useKcpOverride = !useCustomDial && overrideDialHost.isNotBlank() && overrideDialPort > 0
+        val useLoopbackDial = useCustomDial || useKcpOverride
         s.setSocketFactory(object : SocketFactory {
             override fun createSocket(host: String, port: Int): Socket {
+                val dialHost = when {
+                    customDialHostValid != null -> customDialHostValid
+                    useKcpOverride -> overrideDialHost
+                    else -> host
+                }
+                val dialPort = when {
+                    useCustomDial -> customDialPort
+                    useKcpOverride -> overrideDialPort
+                    else -> port
+                }
                 val sock = Socket()
                 sock.tcpNoDelay = true
                 sock.keepAlive = true
-                runCatching { sock.trafficClass = IP_TOS_LOWDELAY }
+                if (dscpTos != 0 && !useLoopbackDial) {
+                    runCatching { sock.trafficClass = dscpTos }
+                }
                 sock.receiveBufferSize = SSH_RECV_BUF_BYTES
                 sock.sendBufferSize = SSH_SEND_BUF_BYTES
-                protectSocket(sock)
-                sock.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+                if (!useLoopbackDial) {
+                    protectSocket(sock)
+                }
+                val connectT0 = System.nanoTime()
+                sock.connect(InetSocketAddress(dialHost, dialPort), CONNECT_TIMEOUT_MS)
+                tcpRttRef.set(((System.nanoTime() - connectT0) / 1_000_000L).coerceAtLeast(1L))
+                if (!useLoopbackDial) {
+                    ImadSocketTuner.applyLowLatencyOptions(
+                        socket = sock,
+                        enableQuickAck = enableTcpQuickAck,
+                        userTimeoutMs = ImadSocketTuner.DEFAULT_USER_TIMEOUT_MS,
+                        dscpTos = dscpTos,
+                    )
+                }
+                createdSockRef.set(sock)
                 return sock
             }
 
             override fun getInputStream(socket: Socket): InputStream = socket.getInputStream()
-            override fun getOutputStream(socket: Socket): OutputStream = socket.getOutputStream()
+            override fun getOutputStream(socket: Socket): OutputStream {
+                val raw = socket.getOutputStream()
+                return if (enableSshBannerSplit && !useLoopbackDial) SplitBannerOutputStream(raw) else raw
+            }
         })
 
         val sessionId = randomHex(16)
@@ -476,7 +925,7 @@ class ImadSshTunnelEngine(
             s.setServerAliveCountMax(SERVER_ALIVE_COUNT_MAX)
             s.setServerAliveInterval(SERVER_ALIVE_INTERVAL_MS)
         }
-        return s
+        return Triple(s, createdSockRef.get(), tcpRttRef.get())
     }
 
     private fun acceptLoop(ss: ServerSocket, isHttp: Boolean) {
@@ -731,8 +1180,9 @@ class ImadSshTunnelEngine(
             }
             return OpenedChannel(slot, ch)
         } catch (_: Exception) {
+            // Do not inflate smoothedRttMs on remote destination errors (e.g. closed port / blocked host):
+            // only track consecutive failures and verify SSH session health if repeated.
             val fails = slot.consecutiveFailures.incrementAndGet()
-            slot.smoothedRttMs.updateAndGet { (it + 120L).coerceAtMost(2000L) }
             val shouldEvict = if (!slot.session.isConnected) {
                 true
             } else if (fails >= MAX_SLOT_FAILURES_EVICT) {
@@ -759,19 +1209,22 @@ class ImadSshTunnelEngine(
     }
 
     private fun updateSlotLatencyAndBloat(slot: PoolSlot, openMs: Long, now: Long) {
+        // openMs includes remote target TCP handshake, so cap upward inflation relative to the node's baseline tunnel RTT
         val clampedSample = openMs.coerceAtMost(800L)
-        slot.smoothedRttMs.updateAndGet { prev ->
-            ((prev * 3L) + clampedSample) / 4L
-        }
+        val prevBase = slot.baselineRttMs.get().coerceAtLeast(15L)
         val base = slot.baselineRttMs.updateAndGet { prev ->
             when {
                 prev <= 0L || clampedSample < prev -> clampedSample
-                !slot.isCurrentlyBloated(now) -> ((prev * 15L) + clampedSample) / 16L
+                !slot.isCurrentlyBloated(now) && clampedSample <= prev + 40L -> ((prev * 15L) + clampedSample) / 16L
                 else -> prev
             }
         }
+        val cappedTunnelSample = minOf(clampedSample, base + 35L)
+        slot.smoothedRttMs.updateAndGet { prev ->
+            ((prev * 3L) + cappedTunnelSample) / 4L
+        }
         if (enableBufferbloatGuard) {
-            val bloatThreshold = maxOf((base * 22L) / 10L, base + BLOAT_DELTA_MS)
+            val bloatThreshold = maxOf(prevBase * 4L, prevBase + BLOAT_DELTA_MS)
             if (clampedSample > bloatThreshold) {
                 slot.bloated.set(true)
                 slot.bloatUntilMs.set(now + BLOAT_COOLDOWN_MS)
@@ -779,7 +1232,7 @@ class ImadSshTunnelEngine(
                 if (now - lastLog >= BLOAT_LOG_COOLDOWN_MS && slot.lastBloatLogMs.compareAndSet(lastLog, now)) {
                     onLog(
                         "RTCP",
-                        "Bloat guard pacing ${slot.node.ip} (rtt=${openMs}ms vs base=${base}ms)",
+                        "Bloat guard pacing ${slot.node.ip} (open=${openMs}ms vs base=${base}ms)",
                         false,
                     )
                 }
@@ -825,6 +1278,9 @@ class ImadSshTunnelEngine(
                     } else {
                         sshOut.write(buf, 0, n)
                         sshOut.flush()
+                        if (enableTcpQuickAck && n <= INTERACTIVE_PACKET_BYTES) {
+                            slot.sshSocket?.let { ImadSocketTuner.pulseQuickAckIfDue(it, slot.lastQuickAckPulseMs) }
+                        }
                     }
                     pendingSentBytes.addAndGet(n.toLong())
                 }
@@ -842,6 +1298,9 @@ class ImadSshTunnelEngine(
                 if (n > 0) {
                     cout.write(downBuf, 0, n)
                     cout.flush()
+                    if (enableTcpQuickAck && n <= INTERACTIVE_PACKET_BYTES) {
+                        slot.sshSocket?.let { ImadSocketTuner.pulseQuickAckIfDue(it, slot.lastQuickAckPulseMs) }
+                    }
                     pendingRecvBytes.addAndGet(n.toLong())
                 }
             }
@@ -852,8 +1311,12 @@ class ImadSshTunnelEngine(
     }
 
     private fun configureLocalSocket(client: Socket) {
-        client.tcpNoDelay = true
-        runCatching { client.trafficClass = IP_TOS_LOWDELAY }
+        ImadSocketTuner.applyLowLatencyOptions(
+            socket = client,
+            enableQuickAck = enableTcpQuickAck,
+            userTimeoutMs = 0,
+            dscpTos = dscpTos,
+        )
         client.receiveBufferSize = LOCAL_SOCKET_BUF_BYTES
         client.sendBufferSize = LOCAL_SOCKET_BUF_BYTES
         client.soTimeout = 10_000
@@ -908,6 +1371,45 @@ class ImadSshTunnelEngine(
         override fun getHostKey(host: String?, type: String?): Array<HostKey> = emptyArray()
     }
 
+    /**
+     * ByeDPI-style 4-byte SSH-2.0- banner split: sends "SSH-" in the first TCP segment
+     * followed immediately by the rest of the identification string so DPI classifiers don't
+     * match the full banner in segment 1.
+     */
+    private class SplitBannerOutputStream(
+        private val out: OutputStream,
+    ) : OutputStream() {
+        @Volatile
+        private var firstWriteDone = false
+
+        override fun write(b: Int) {
+            firstWriteDone = true
+            out.write(b)
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            if (!firstWriteDone) {
+                firstWriteDone = true
+                if (len > 6 &&
+                    b[off] == 'S'.code.toByte() &&
+                    b[off + 1] == 'S'.code.toByte() &&
+                    b[off + 2] == 'H'.code.toByte() &&
+                    b[off + 3] == '-'.code.toByte()
+                ) {
+                    out.write(b, off, 4)
+                    out.flush()
+                    out.write(b, off + 4, len - 4)
+                    out.flush()
+                    return
+                }
+            }
+            out.write(b, off, len)
+        }
+
+        override fun flush() = out.flush()
+        override fun close() = out.close()
+    }
+
     companion object {
         private const val CONNECT_TIMEOUT_MS = 5500
         private const val CHANNEL_CONNECT_TIMEOUT_MS = 4500
@@ -918,23 +1420,61 @@ class ImadSshTunnelEngine(
         private const val MAX_SLOT_FAILURES_EVICT = 2
         private const val MAX_SLOT_FAILURES = 3
         private const val MAX_FAILOVER_ATTEMPTS = 12
+        private const val QUARANTINE_TTL_MS = 10 * 60_000L
         private const val FAILURE_PENALTY_MS = 150L
-        private const val BLOAT_PENALTY_MS = 220L
-        private const val BLOAT_DELTA_MS = 120L
-        private const val BLOAT_COOLDOWN_MS = 4_000L
+        private const val BLOAT_PENALTY_MS = 80L
+        private const val BLOAT_DELTA_MS = 350L
+        private const val BLOAT_COOLDOWN_MS = 3_000L
         private const val BLOAT_LOG_COOLDOWN_MS = 10_000L
-        private const val BLOAT_PACED_CHUNK_BYTES = 8 * 1024
-        private const val BLOAT_PACE_DELAY_MS = 2L
-        private const val HEDGE_DELAY_MS = 150L
+        private const val BLOAT_PACED_CHUNK_BYTES = 16 * 1024
+        private const val BLOAT_PACE_DELAY_MS = 1L
+        private const val HEDGE_DELAY_MS = 450L
+        private const val HAPPY_EYEBALLS_STAGGER_MS = 75L
+        private const val INTERACTIVE_PACKET_BYTES = 512
         private const val MAX_CONCURRENT_HEDGES = 6
         private const val RELAY_CHUNK_BYTES = 32 * 1024 // Exact match to SSH max packet size (32768)
         private const val SSH_RECV_BUF_BYTES = 2 * 1024 * 1024 // Keep full 2MB DL window
         private const val SSH_SEND_BUF_BYTES = 256 * 1024 // Anti-bufferbloat cap to avoid 100ms UL spikes
         private const val LOCAL_SOCKET_BUF_BYTES = 256 * 1024
-        private const val IP_TOS_LOWDELAY = 0x10
-        private const val CONCURRENCY_PENALTY_MS = 6L
+        private const val CONCURRENCY_PENALTY_MS = 2L
         private const val METRICS_FLUSH_INTERVAL_MS = 400L
         private val HEX_CHARS = "0123456789abcdef".toCharArray()
         private val rng = SecureRandom()
+        private val quarantinedIps = ConcurrentHashMap<String, Long>()
+
+        fun quarantineIfBadNode(ip: String, reason: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+            if (ip.isBlank()) return false
+            val shouldQuarantine = reason.contains("Auth fail", ignoreCase = true) ||
+                reason.contains("closed", ignoreCase = true) ||
+                reason.contains("timeout", ignoreCase = true) ||
+                reason.contains("refused", ignoreCase = true) ||
+                reason.contains("EOF", ignoreCase = true)
+            if (shouldQuarantine) {
+                quarantinedIps[ip] = nowMs + QUARANTINE_TTL_MS
+            }
+            return shouldQuarantine
+        }
+
+        fun isIpQuarantined(ip: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+            val until = quarantinedIps[ip] ?: return false
+            if (nowMs >= until) {
+                quarantinedIps.remove(ip, until)
+                return false
+            }
+            return true
+        }
+
+        fun clearQuarantine() {
+            quarantinedIps.clear()
+        }
+
+        /**
+         * Honest AIR path selector: chooses 2-Hop ONLY when it actually measures lower RTT than 1-Hop.
+         */
+        fun decideMultiHopWinner(oneHopRttMs: Long, twoHopRttMs: Long): Boolean {
+            if (twoHopRttMs <= 0L) return false
+            if (oneHopRttMs <= 0L) return true
+            return twoHopRttMs < oneHopRttMs
+        }
     }
 }

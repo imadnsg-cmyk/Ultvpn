@@ -444,7 +444,14 @@ fun HomeScreen(
                             )
                         }
                         Text(
-                            text = "Peak ↓ ${Formatters.formatRate(metrics.peakDownBytesPerSec)}",
+                            text = buildString {
+                                append("Used ${Formatters.formatBytes(metrics.bytesReceived + metrics.bytesSent)}")
+                                if (metrics.tunCoreLabel.isNotBlank()) {
+                                    append(" • ${metrics.tunCoreLabel}")
+                                } else {
+                                    append(" • Peak ↓ ${Formatters.formatRate(metrics.peakDownBytesPerSec)}")
+                                }
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -574,7 +581,10 @@ fun HomeScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             Text(
-                                text = "${state.settings.dnsProvider.primaryIp} • ${state.settings.protocolMode.badge}",
+                                text = buildString {
+                                    append("${state.settings.dnsProvider.primaryIp} • ${state.settings.protocolMode.badge}")
+                                    if (metrics.kcptunActive) append(" • KCP")
+                                },
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurface,
                                 maxLines = 1,

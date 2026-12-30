@@ -8,7 +8,6 @@ import android.net.VpnService
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
-import androidx.annotation.RequiresApi
 import com.example.R
 import com.example.data.TunnelStatus
 import com.imad.library.ImadRegions
@@ -58,7 +57,6 @@ internal object QuickTilePolicy {
  * Native Android Quick Settings (notification shade) instant toggle tile for PulseVPN.
  * Tapping connects or disconnects directly in the background without opening the app UI.
  */
-@RequiresApi(Build.VERSION_CODES.N)
 class PulseVpnTileService : TileService() {
 
     private var scope: CoroutineScope? = null
@@ -117,6 +115,8 @@ class PulseVpnTileService : TileService() {
         }
     }
 
+    @Suppress("DEPRECATION")
+    @android.annotation.SuppressLint("StartActivityAndCollapseDeprecated")
     private fun launchTransparentConsent() {
         val intent = VpnConsentActivity.createLaunchIntent(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -128,7 +128,6 @@ class PulseVpnTileService : TileService() {
             )
             startActivityAndCollapse(pending)
         } else {
-            @Suppress("DEPRECATION")
             startActivityAndCollapse(intent)
         }
     }
@@ -190,13 +189,11 @@ class PulseVpnTileService : TileService() {
 
     companion object {
         fun requestUpdate(context: Context) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                runCatching {
-                    requestListeningState(
-                        context,
-                        ComponentName(context, PulseVpnTileService::class.java),
-                    )
-                }
+            runCatching {
+                requestListeningState(
+                    context,
+                    ComponentName(context, PulseVpnTileService::class.java),
+                )
             }
         }
     }

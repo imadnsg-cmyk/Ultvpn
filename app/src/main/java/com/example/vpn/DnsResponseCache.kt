@@ -35,7 +35,7 @@ class DnsResponseCache(maxEntries: Int = 256) {
         return copy
     }
 
-    fun put(query: ByteArray, response: ByteArray) {
+    fun put(query: ByteArray, response: ByteArray, minTtlSeconds: Long = 30L) {
         if (query.size < 17 || response.size < 17) return
         // Only cache positive NOERROR responses (RCODE == 0) with at least 1 answer
         val rcode = response[3].toInt() and 0x0F
@@ -43,7 +43,8 @@ class DnsResponseCache(maxEntries: Int = 256) {
         if (rcode != 0 || anCount <= 0) return
 
         val key = extractQuestionKey(query) ?: return
-        val ttlSec = parseMinTtlSeconds(response).coerceIn(30L, 600L)
+        val floor = minTtlSeconds.coerceIn(30L, 300L)
+        val ttlSec = parseMinTtlSeconds(response).coerceIn(floor, 600L)
         val entry = Entry(
             responsePacket = response.copyOf(),
             expiresAtMs = System.currentTimeMillis() + ttlSec * 1000L,

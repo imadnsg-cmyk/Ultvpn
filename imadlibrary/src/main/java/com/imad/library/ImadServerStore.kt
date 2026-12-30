@@ -82,48 +82,98 @@ object ImadServerStore {
     }
 
     /**
-     * Standalone 2-sample jitter-aware TCP:22 race across regional scouts and lowest-RTT nodes.
+     * Selects up to [maxCandidates] diverse probe targets without letting UK-measured seed latencies
+     * (`GB`/`NL`) starve nearby Tier 0–2 Mediterranean/Central-EU hubs (`IT`, `RS`, `AT`, `DE`, `FR`, `CH`).
      */
-    suspend fun probeFastestServers(
+    fun selectProbeCandidates(
         servers: List<ImadServerEntry>,
         regionFilter: String = "",
-        maxCandidates: Int = 72,
-        timeoutMs: Int = 450,
-    ): List<ImadServerEntry> = withContext(Dispatchers.IO) {
+        maxCandidates: Int = 128,
+    ): List<ImadServerEntry> {
         val filtered = servers.filter { node ->
             node.sshPort > 0 &&
                 (regionFilter.isBlank() || node.region.equals(regionFilter, ignoreCase = true))
-        }.ifEmpty { servers }
+        }.ifEmpty { servers.filter { it.sshPort > 0 } }
+        if (filtered.isEmpty() || maxCandidates <= 0) return emptyList()
 
-        val candidates: List<ImadServerEntry> = if (regionFilter.isBlank()) {
-            val picked = LinkedHashSet<ImadServerEntry>()
-            for ((_, group) in filtered.groupBy { it.region }) {
-                val best = group.sortedWith(
-                    compareByDescending<ImadServerEntry> { it.online }
-                        .thenBy { if (it.latencyMs > 0) it.latencyMs else Int.MAX_VALUE },
-                ).firstOrNull()
-                if (best != null && picked.add(best) && picked.size >= maxCandidates) break
-            }
-            if (picked.size < maxCandidates) {
-                val rest = filtered.sortedWith(
-                    compareByDescending<ImadServerEntry> { it.online }
-                        .thenBy { if (it.latencyMs > 0) it.latencyMs else Int.MAX_VALUE },
-                )
-                for (n in rest) {
-                    if (picked.add(n) && picked.size >= maxCandidates) break
-                }
-            }
-            picked.toList()
-        } else {
-            filtered.sortedWith(
+        val comparator = compareByDescending<ImadServerEntry> { it.online }
+            .thenBy { ImadRegions.regionDistanceTierForSyria(it.region) }
+            .thenBy { if (it.latencyMs > 0) it.latencyMs else Int.MAX_VALUE }
+
+        if (regionFilter.isNotBlank()) {
+            return filtered.sortedWith(
                 compareByDescending<ImadServerEntry> { it.online }
                     .thenBy { if (it.latencyMs > 0) it.latencyMs else Int.MAX_VALUE },
             ).take(maxCandidates)
         }
 
+        val picked = LinkedHashSet<ImadServerEntry>(maxCandidates)
+        val byRegion = filtered.groupBy { it.region.uppercase() }
+            .mapValues { (_, list) -> ArrayDeque(list.sortedWith(comparator)) }
+
+        // Pass 1: guarantee at least 1 scout per region ordered by proximity tier
+        val orderedRegions = byRegion.keys.sortedWith(
+            compareBy<String> { ImadRegions.regionDistanceTierForSyria(it) }
+                .thenBy { it },
+        )
+        for (region in orderedRegions) {
+            val queue = byRegion[region] ?: continue
+            while (queue.isNotEmpty() && picked.size < maxCandidates) {
+                val item = queue.removeFirst()
+                if (picked.add(item)) break
+            }
+            if (picked.size >= maxCandidates) break
+        }
+
+        // Pass 2: round-robin by proximity tier (online nodes first, then offline fallbacks)
+        // so large GB/US pools or stale offline entries never crowd out live Tier 0-2 hubs.
+        for (onlineOnly in listOf(true, false)) {
+            if (picked.size >= maxCandidates) break
+            for (tier in 0..4) {
+                if (picked.size >= maxCandidates) break
+                val tierRegions = orderedRegions.filter { ImadRegions.regionDistanceTierForSyria(it) == tier }
+                var progressed = true
+                while (progressed && picked.size < maxCandidates) {
+                    progressed = false
+                    for (region in tierRegions) {
+                        if (picked.size >= maxCandidates) break
+                        val queue = byRegion[region] ?: continue
+                        val head = queue.firstOrNull() ?: continue
+                        if (onlineOnly && !head.online) continue
+                        while (queue.isNotEmpty()) {
+                            val peek = queue.first()
+                            if (onlineOnly && !peek.online) break
+                            val item = queue.removeFirst()
+                            if (picked.add(item)) {
+                                progressed = true
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return picked.toList()
+    }
+
+    /**
+     * Standalone jitter-aware TCP:22 race across diverse regional scouts and proximity-balanced EU hubs.
+     */
+    suspend fun probeFastestServers(
+        servers: List<ImadServerEntry>,
+        regionFilter: String = "",
+        maxCandidates: Int = 128,
+        timeoutMs: Int = 550,
+    ): List<ImadServerEntry> = withContext(Dispatchers.IO) {
+        val candidates = selectProbeCandidates(
+            servers = servers,
+            regionFilter = regionFilter,
+            maxCandidates = maxCandidates,
+        )
         if (candidates.isEmpty()) return@withContext emptyList()
 
-        val sem = Semaphore(20)
+        // Moderate concurrency prevents self-inflicted LTE/Wi-Fi queue inflation during probing
+        val sem = Semaphore(10)
         val firstPass = coroutineScope {
             candidates.map { node ->
                 async(Dispatchers.IO) {
@@ -139,27 +189,30 @@ object ImadServerStore {
             }.awaitAll()
         }
 
-        val finalists = firstPass.filter { it.online && it.latencyMs > 0 }.sortedBy { it.latencyMs }.take(16)
+        val finalists = firstPass.filter { it.online && it.latencyMs > 0 }.sortedBy { it.latencyMs }.take(20)
         val map = HashMap<String, ImadServerEntry>(firstPass.size)
         firstPass.forEach { map[it.ip] = it }
 
         if (finalists.isNotEmpty()) {
+            val finalistSem = Semaphore(6)
             val stabilized = coroutineScope {
                 finalists.map { node ->
                     async(Dispatchers.IO) {
-                        val samples = mutableListOf(node.latencyMs)
-                        repeat(2) {
-                            val msNext = tcpPing(node.ip, node.sshPort, timeoutMs)
-                            if (msNext > 0) samples.add(msNext)
-                        }
-                        if (samples.size >= 2) {
-                            val sorted = samples.sorted()
-                            val median = sorted[sorted.size / 2]
-                            val spreadPenalty = (sorted.last() - sorted.first()) / 2
-                            val missPenalty = (3 - samples.size) * 40
-                            node.copy(online = true, latencyMs = median + spreadPenalty + missPenalty, probed = true)
-                        } else {
-                            node.copy(online = true, latencyMs = node.latencyMs + 120, probed = true)
+                        finalistSem.withPermit {
+                            val samples = mutableListOf(node.latencyMs)
+                            repeat(2) {
+                                val msNext = tcpPing(node.ip, node.sshPort, timeoutMs)
+                                if (msNext > 0) samples.add(msNext)
+                            }
+                            if (samples.size >= 2) {
+                                val sorted = samples.sorted()
+                                val median = sorted[sorted.size / 2]
+                                val spreadPenalty = (sorted.last() - sorted.first()) / 4
+                                val missPenalty = (3 - samples.size) * 35
+                                node.copy(online = true, latencyMs = median + spreadPenalty + missPenalty, probed = true)
+                            } else {
+                                node.copy(online = true, latencyMs = node.latencyMs + 100, probed = true)
+                            }
                         }
                     }
                 }.awaitAll()

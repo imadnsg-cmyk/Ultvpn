@@ -50,7 +50,10 @@ class TunToSocksBridge(
     private val gameUdpDirectRelay: Boolean = false,
     private val stealthAdBlockerEnabled: Boolean = false,
     private val simShieldEnabled: Boolean = false,
+    private val gamingModeActive: Boolean = false,
+    private val enableTcpQuickAck: Boolean = true,
     private val maxConnectRetries: Int = 1,
+    private val allowDirectUdpDnsFallback: Boolean = false,
     private val protectUdpSocket: ((DatagramSocket) -> Boolean)? = null,
     private val onTcpFlowRetry: (() -> Unit)? = null,
     private val onTcpFlowSuccess: (() -> Unit)? = null,
@@ -482,7 +485,7 @@ class TunToSocksBridge(
                     }
                 }
                 if (enableDnsCache) {
-                    dnsCache.put(query, reply)
+                    dnsCache.put(query, reply, minTtlSeconds = if (gamingModeActive) 120L else 30L)
                 }
                 val udpPayload = if (reply.size > maxUdpPayload) {
                     buildTruncatedDnsResponse(query) ?: return@launch
@@ -637,6 +640,24 @@ class TunToSocksBridge(
         return "$domain:$qType"
     }
 
+    private fun forwardDnsOverDirectUdp(dnsIp: String, dnsPort: Int, query: ByteArray): ByteArray? {
+        if (!allowDirectUdpDnsFallback || protectUdpSocket == null) return null
+        return try {
+            DatagramSocket().use { sock ->
+                if (protectUdpSocket.invoke(sock) != true) return null
+                sock.soTimeout = 1800
+                val addr = InetAddress.getByName(dnsIp)
+                sock.send(DatagramPacket(query, query.size, addr, dnsPort))
+                val respBuf = ByteArray(1500)
+                val respPkt = DatagramPacket(respBuf, respBuf.size)
+                sock.receive(respPkt)
+                if (respPkt.length > 0) respBuf.copyOfRange(0, respPkt.length) else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private suspend fun resolveDnsCoalesced(key: String, targetIp: String, query: ByteArray): ByteArray? {
         inFlightDns[key]?.let { existing ->
             return runCatching { existing.await() }.getOrNull()
@@ -650,9 +671,13 @@ class TunToSocksBridge(
             val res = if (enableHedgedDns) {
                 val secondaryIp = if (dnsFallbackIp != targetIp) dnsFallbackIp else if (targetIp == "1.1.1.1") "8.8.8.8" else "1.1.1.1"
                 resolveDnsHedged(targetIp, secondaryIp, query)
+                    ?: forwardDnsOverDirectUdp(targetIp, 53, query)
+                    ?: forwardDnsOverDirectUdp(secondaryIp, 53, query)
             } else {
                 forwardDnsOverSocks5(targetIp, 53, query)
                     ?: forwardDnsOverSocks5(dnsFallbackIp, 53, query)
+                    ?: forwardDnsOverDirectUdp(targetIp, 53, query)
+                    ?: forwardDnsOverDirectUdp(dnsFallbackIp, 53, query)
             }
             deferred.complete(res)
             res
@@ -784,13 +809,19 @@ class TunToSocksBridge(
     }
 
     private fun connectSocks5Raw(addrBytes: ByteArray, dstPort: Int, timeoutMs: Int): Socket {
+        val tos = com.imad.library.ImadSocketTuner.DSCP_CS0
         val socket = Socket()
         socket.tcpNoDelay = true
-        runCatching { socket.trafficClass = IP_TOS_LOW_DELAY }
         socket.receiveBufferSize = SOCKET_BUFFER_BYTES
         socket.sendBufferSize = SOCKET_BUFFER_BYTES
         socket.soTimeout = timeoutMs
         socket.connect(InetSocketAddress(socksHost, socksPort), timeoutMs)
+        com.imad.library.ImadSocketTuner.applyLowLatencyOptions(
+            socket = socket,
+            enableQuickAck = enableTcpQuickAck,
+            userTimeoutMs = 0,
+            dscpTos = tos,
+        )
 
         val out = socket.getOutputStream()
         val input = socket.getInputStream()
@@ -909,6 +940,8 @@ class TunToSocksBridge(
         private val rxLock = Any()
         private val outOfOrder = TreeMap<Long, ByteArray> { a, b -> seqDiff(a, b) }
         private val pendingWriteBytes = AtomicInteger(0)
+        private val lastQuickAckPulseMs = java.util.concurrent.atomic.AtomicLong(0L)
+        private val isPriorityGameFlow = gamingModeActive || isPriorityGamePort(key.dstPort)
         private val writeQueue = Channel<WriteOp>(Channel.UNLIMITED)
         private var writerJob: Job? = null
 
@@ -1015,6 +1048,9 @@ class TunToSocksBridge(
                                 }
                                 if (wroteData) {
                                     remoteOut.flush()
+                                    if (enableTcpQuickAck && isPriorityGameFlow) {
+                                        com.imad.library.ImadSocketTuner.pulseQuickAckIfDue(sock, lastQuickAckPulseMs)
+                                    }
                                     val needsAck = unackedSegments.get() > 0 ||
                                         (wasConstrained && availableWindowBytes() >= (maxWin * 3) / 4)
                                     if (!closed && !finOp && needsAck) {
@@ -1152,7 +1188,8 @@ class TunToSocksBridge(
                         val bytes = unackedBytes.addAndGet(data.size)
                         val maxWin = if (clientSupportsWs) SCALED_MAX_WINDOW else UNSCALED_MAX_WINDOW
                         val windowTight = availableWindowBytes() < (maxWin / 2)
-                        if (isPsh || windowTight || segs >= UPLOAD_ACK_COALESCE_SEGMENTS || bytes >= UPLOAD_ACK_COALESCE_BYTES) {
+                        val interactiveFlush = isPriorityGameFlow || data.size <= 512
+                        if (isPsh || interactiveFlush || windowTight || segs >= UPLOAD_ACK_COALESCE_SEGMENTS || bytes >= UPLOAD_ACK_COALESCE_BYTES) {
                             unackedSegments.set(0)
                             unackedBytes.set(0)
                             ackToSend = true

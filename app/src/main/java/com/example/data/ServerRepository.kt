@@ -62,9 +62,14 @@ class ServerRepository(private val context: Context) {
             .sortedWith(compareByDescending<RegionSummary> { it.onlineCount }.thenBy { if (it.bestLatencyMs > 0) it.bestLatencyMs else Int.MAX_VALUE })
     }
 
+    fun invalidateProbeCache() {
+        lastFastProbeMs = 0L
+        lastFastProbeRegion = "__NONE__"
+    }
+
     suspend fun fastPreProbeForConnect(
         settings: VpnSettings,
-        maxCandidates: Int = 72,
+        maxCandidates: Int = 128,
     ): Int = withContext(Dispatchers.IO) {
         ensureLoaded()
         if (settings.pinnedServerId.isNotBlank()) return@withContext 0
@@ -73,7 +78,7 @@ class ServerRepository(private val context: Context) {
 
         val now = System.currentTimeMillis()
         val regionKey = settings.selectedRegion.uppercase()
-        if (now - lastFastProbeMs < 60_000L && lastFastProbeRegion == regionKey && current.any { it.probed && it.online }) {
+        if (now - lastFastProbeMs < 20_000L && lastFastProbeRegion == regionKey && current.any { it.probed && it.online }) {
             return@withContext current.count { it.probed && it.online }
         }
 
@@ -98,7 +103,7 @@ class ServerRepository(private val context: Context) {
             servers = imadEntries,
             regionFilter = settings.selectedRegion,
             maxCandidates = maxCandidates,
-            timeoutMs = 450,
+            timeoutMs = 550,
         )
         val byId = probedEntries.associateBy { it.id }
         val merged = current.map { old ->

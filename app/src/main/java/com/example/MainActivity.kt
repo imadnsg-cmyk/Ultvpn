@@ -357,6 +357,13 @@ private fun TabContent(
                     viewModel.boostGame(game, region)
                     onSwitchTab(AppTab.HOME)
                 },
+                onToggleTcpQuickAck = { viewModel.setTcpQuickAckEnabled(it) },
+                onToggleWifiLock = { viewModel.setLowLatencyWifiLockEnabled(it) },
+                onToggleParallelRace = { viewModel.setParallelStartRaceEnabled(it) },
+                onToggleKcptun = { viewModel.setKcptunEnabled(it) },
+                onSaveKcptunConfig = { host, port, key, mode, crypt, ds, ps ->
+                    viewModel.saveKcptunConfig(host, port, key, mode, crypt, ds, ps)
+                },
             )
             AppTab.SERVERS -> ServersScreen(
                 state = state,
@@ -379,11 +386,17 @@ private fun TabContent(
             )
             AppTab.SPEED -> SpeedScreen(
                 state = state,
+                onSelectDataMode = { viewModel.setSpeedTestDataMode(it) },
                 onRunSpeedTest = { viewModel.runSpeedTest() },
             )
             AppTab.SETTINGS -> SettingsScreen(
                 state = state,
                 onSelectProtocol = { viewModel.setProtocolMode(it) },
+                onSelectWarpTransport = { viewModel.setWarpTransport(it) },
+                onSelectByeDpiStrategy = { viewModel.setByeDpiStrategy(it) },
+                onResetWarpKey = { viewModel.resetWarpRegistration() },
+                onToggleSmartMultiHop = { viewModel.setSmartMultiHopEnabled(it) },
+                onSelectRelayExitRegion = { viewModel.setRelayExitRegion(it) },
                 onSelectDns = { viewModel.setDnsProvider(it) },
                 onWorkerPoolChange = { viewModel.setWorkerPoolSize(it) },
                 onWorkerPoolChangeFinished = { viewModel.onTunnelConfigFinished() },
@@ -398,6 +411,13 @@ private fun TabContent(
                 onToggleAutoReconnect = { viewModel.setAutoReconnect(it) },
                 onToggleBufferbloatGuard = { viewModel.setBufferbloatGuardEnabled(it) },
                 onToggleHedgedConnect = { viewModel.setHedgedConnectEnabled(it) },
+                onToggleSshBannerSplit = { viewModel.setSshBannerSplitEnabled(it) },
+                onToggleNativeCTunnel = { viewModel.setNativeCTunnelEnabled(it) },
+                onToggleDynamicPoolScaling = { viewModel.setDynamicPoolScalingEnabled(it) },
+                onToggleDataSaver = { viewModel.setDataSaverEnabled(it) },
+                onToggleTcpQuickAck = { viewModel.setTcpQuickAckEnabled(it) },
+                onToggleWifiLock = { viewModel.setLowLatencyWifiLockEnabled(it) },
+                onToggleParallelRace = { viewModel.setParallelStartRaceEnabled(it) },
                 onToggleRootOptimization = { enabled, onNotice ->
                     viewModel.setRootOptimizationEnabled(enabled, onNotice)
                 },

@@ -221,16 +221,29 @@ object RootTunnelTools {
                 isDaemon = true
                 start()
             }
-            val finished = process.waitFor(timeoutSec, TimeUnit.SECONDS)
+            val finished = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                process.waitFor(timeoutSec, TimeUnit.SECONDS)
+            } else {
+                val deadline = System.currentTimeMillis() + (timeoutSec * 1000L)
+                var done = false
+                while (System.currentTimeMillis() < deadline) {
+                    if (!ByeDpiBridge.isProcessAlive(process)) {
+                        done = true
+                        break
+                    }
+                    Thread.sleep(50L)
+                }
+                done
+            }
             if (!finished) {
-                process.destroyForcibly()
+                ByeDpiBridge.destroyProcessForcibly(process)
                 return -2 to ""
             }
             reader.join(500L)
             val text = synchronized(outBuilder) { outBuilder.toString() }
             process.exitValue() to text
         } catch (_: Exception) {
-            runCatching { process?.destroyForcibly() }
+            runCatching { process?.let { ByeDpiBridge.destroyProcessForcibly(it) } }
             -1 to ""
         }
     }
